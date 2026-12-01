@@ -26,6 +26,21 @@ except ImportError:
     PQC_AVAILABLE = False
 _passphrase_cache = None
 
+def _ws_is_open(ws) -> bool:
+    # R51-WSOPEN-1: websockets >= 14 removed ClientConnection.open
+    # (the venv has websockets 17.4, which exposes only .state).
+    # The old `self.ws.open` raises AttributeError and kills run()
+    # the moment a recovery reconnect sets _recovery_done (smoke
+    # run 2: both B miners died that way). Prefer the .state enum
+    # (name == "OPEN"); fall back to the legacy .open attribute.
+    if ws is None:
+        return False
+    _st = getattr(ws, "state", None)
+    if _st is not None:
+        return getattr(_st, "name", "") == "OPEN"
+    return bool(getattr(ws, "open", False))
+
+
 def _derive_key(passphrase: str, salt: bytes) -> bytes:
     from argon2.low_level import hash_secret_raw, Type
     return hash_secret_raw(secret=passphrase.encode("utf-8"), salt=salt,
@@ -151,6 +166,26 @@ def safe_int(val, default=0):
     except (TypeError, ValueError):
         return default
 
+def _maze_from_wire(m, size):
+    """R54 (SPARSE-WIRE-1): accept a maze as a dense 3D list (old wire)
+    or a sparse {"open": [[x, y, z], ...], "size": N} dict (new wire).
+    Returns a dense 3D list (True = wall, False = open), identical
+    either way. The sparse form lists the OPEN cells (the minority -
+    the maze is ~65% walls, so a walls list would be bigger than dense).
+    """
+    if isinstance(m, dict) and isinstance(m.get("open"), list):
+        n = safe_int(m.get("size") or size, 0)
+        dense = [[[True] * n for _ in range(n)] for _ in range(n)]
+        for c in m["open"]:
+            try:
+                x, y, z = int(c[0]), int(c[1]), int(c[2])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if 0 <= x < n and 0 <= y < n and 0 <= z < n:
+                dense[z][y][x] = False
+        return dense
+    return m
+
 def log(msg, state="info", tag="sys0"):
     if tag.startswith("net"):
         bg = BG_B
@@ -175,6 +210,12 @@ def move_log(miner_id, accepted, total, pos, movenonce, computetime, ping, balan
         fg, bg, sym = RED, BG_R, " ghost! "
     else:
         fg, bg, sym = RED, BG_R, "rejected"
+
+    # R54 (PRINT-ALL-1): print every accepted move. The R50 throttle
+    # (1st + every 50th) hid the miner's real pace - the log showed a
+    # few accepted lines while the miner made 211 moves in 5 min, so
+    # it looked slow when it was not. Xaver asked for all shares
+    # printed; the log is verbose by design now.
 
     pos_str = f"({pos[0]}, {pos[1]}, {pos[2]})" if pos else "(0, 0, 0)"
     sr = (accepted / total * 100) if total > 0 else 0
@@ -317,6 +358,19 @@ MOVE_TIMEOUT = 30.0
 # the dead 30 s wait; at most 5 extra requests per wait, far below
 # the node's 60/60 s per-miner WS budget for non-exempt messages.
 SYNC_RESEND_INTERVAL = 5.0
+# R49-SYNC-RECOVERY: consecutive state-sync timeouts (each a full
+# MOVE_TIMEOUT wait with re-sends) before the miner stops
+# re-requesting on a presumably-dead channel and forces a fresh
+# reconnect + re-register (see _request_state_sync_wait /
+# _force_sync_recovery). One timeout is not proof of a dead
+# channel (a frozen node loop stalls every reply, R48 F1: 185 s),
+# but two consecutive 30 s waits with no reply at all is ~60 s
+# of sync silence across 10 re-sends. The live R48 run recovered
+# only via the 3-move-timeout path (~180 s+) or a socket close,
+# and a trickle of accepted moves resets that counter, so the
+# stall could persist indefinitely. 2 keeps the bound tight
+# without firing on one slow node.
+SYNC_MAX_CONSECUTIVE_TIMEOUTS = 2
 # R30: a move that lands on the goal is a catch; the node then generates
 # a brand-new maze (cold, 16 s at size 15, 54-72 s at 19, ~120 s at 22)
 # before it can ack, so the 30 s MOVE_TIMEOUT fires on every catch at
@@ -755,7 +809,10 @@ def _save_miner_peers(peers: dict) -> None:
     recently seen entries."""
     items = sorted(peers.items(), key=lambda kv: kv[1].get("last_seen", 0), reverse=True)
     pruned = dict(items[:PEER_CACHE_MAX])
-    tmp = MINER_PEERS_FILE + ".tmp"
+    # R42: two miners on one device shared one .tmp; the replace
+    # collided (WinError 32). A per-process tmp makes the collision
+    # impossible; the shared cache file itself is still shared.
+    tmp = MINER_PEERS_FILE + f".{os.getpid()}.tmp"
     try:
         with open(tmp, "w") as f:
             json.dump(pruned, f, indent=2)
@@ -1151,6 +1208,12 @@ def solve_pow_parallel(seed, difficulty, workers: int, executor, duty: float = 1
 DQN_MODEL_JSON = "dqn_maze_model.json"
 DQN_MODEL_PT = "dqn_maze_model.pt"
 
+
+def dqn_model_path(miner_id, model_format="json"):
+    # R42: per-miner legacy-DQN model file. Two miners on one
+    # device/wallet shared one brain file; each miner gets its own.
+    return f"dqn_maze_model_{miner_id}.pt" if model_format == "pt" else f"dqn_maze_model_{miner_id}.json"
+
 class DQNAgent:
     def __init__(self, state_size=40, action_size=6, hidden_size=64, model_format="json"):
         self.state_size = state_size
@@ -1313,10 +1376,21 @@ class DQNAgent:
             }
             torch.save(state, path)
         except ImportError:
-            self._save_json(DQN_MODEL_JSON, snap)
+            self._save_json(path[:-3] + ".json" if path.endswith(".pt") else DQN_MODEL_JSON, snap)
 
     def load(self, path=None):
         if path is None:
+            if os.path.exists(DQN_MODEL_PT):
+                path = DQN_MODEL_PT
+                self.model_format = "pt"
+            elif os.path.exists(DQN_MODEL_JSON):
+                path = DQN_MODEL_JSON
+                self.model_format = "json"
+            else:
+                return False
+        elif not os.path.exists(path):
+            # R42: per-miner file missing - adopt the legacy shared
+            # brain once (migration), then saves go to the per-miner file.
             if os.path.exists(DQN_MODEL_PT):
                 path = DQN_MODEL_PT
                 self.model_format = "pt"
@@ -1610,6 +1684,20 @@ def lookahead_plan(maze, start, goal, ghost, known_walls=None, forbidden=None,
                 return [s[0] for s in states[1:]], states
             if n == gpos:
                 continue                        # walked into the ghost
+            # R51-SEALRATE-1: enforce the search time budget before
+            # every ghost-model step. A step can trigger a cold
+            # _GhostModel.field() BFS (O(size^3), ~20-90 ms at size
+            # 20, worse at 26), so the old check every 64 expansions
+            # let one call run 6-34x past max_seconds (bench: 1.9-3.8 s
+            # at size 20, 4.6-16.5 s at size 26 for a 0.48 s budget),
+            # blocking the miner event loop and delaying produce_block
+            # receipt by seconds. The search still returns the same
+            # path when it finishes inside the budget; only the abort
+            # point moves earlier, so a call now costs at most
+            # max_seconds plus one field BFS. Fallback on abort is the
+            # existing A*/BFS chain, unchanged.
+            if time.perf_counter() > t_end:
+                return None, None
             ng = gm.step(gpos, n)
             if ng == n:
                 continue                        # ghost reaches us
@@ -1929,6 +2017,14 @@ class _ComputePool:
 
 # ─── D3QN (Dueling + Double DQN), numpy ─────────────────────────────────────
 D3QN_MODEL_JSON = "d3qn_maze_model.json"
+
+
+def d3qn_model_path(miner_id):
+    # R42: per-miner D3QN model file. Two miners on one device/wallet
+    # shared one brain file and one .tmp; the .tmp replace collided
+    # (WinError 32) and the two mazes shared one brain. Each miner
+    # gets its own file, named by its miner_id.
+    return f"d3qn_maze_model_{miner_id}.json"
 _NUMPY_CACHE = [None, False]
 
 
@@ -2023,6 +2119,11 @@ class D3QNAgent:
         self.steps_done = 0
         self.last_loss = 0.0
         self.lock = threading.Lock()
+        # R48 FIX 7: serialises whole D3QN saves (write + replace).
+        # Distinct from self.lock: that one guards only the
+        # in-memory snapshot, so training/moves never stall on
+        # the multi-MB JSON dump.
+        self._save_lock = threading.Lock()
         self.memory = _NPRing(np, mem_cap, self.state_size)
         self._init_params()
 
@@ -2148,15 +2249,61 @@ class D3QNAgent:
                         "state_size": self.state_size, "action_size": self.action_size,
                         "epsilon": self.epsilon, "steps": self.steps_done,
                         "p": {k: v.tolist() for k, v in self.p.items()}}
-            tmp = path + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(snap, f)
-            os.replace(tmp, path)
-        except (OSError, TypeError, ValueError) as e:
+        except (TypeError, ValueError) as e:
             log(f"D3QN save error: {e}", "warning", "dqn0")
+            return
+        # R48 FIX 7: the old code wrote every save to one shared
+        # "<path>.tmp" with no save lock and a single os.replace.
+        # Two saves at once (train thread every 30 s vs the
+        # nav-loop-exit / stop() save) wrote the same tmp while
+        # the other replaced it, and a second miner process with
+        # the same miner_id did the same; on Windows os.replace
+        # then fails with WinError 5 and the save was dropped.
+        save_lock = getattr(self, "_save_lock", None)
+        if save_lock is None:
+            save_lock = self._save_lock = threading.Lock()
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        with save_lock:
+            try:
+                with open(tmp, "w") as f:
+                    json.dump(snap, f)
+                    f.flush()
+                    os.fsync(f.fileno())
+            except (OSError, TypeError, ValueError) as e:
+                log(f"D3QN save error: {e}", "warning", "dqn0")
+                return
+            for _attempt in range(5):
+                try:
+                    os.replace(tmp, path)
+                    return
+                except PermissionError as e:
+                    # WinError 5 / 32: target briefly held by an
+                    # AV scan, indexer, cloud sync, or another
+                    # process - back off and retry.
+                    _err = e
+                    if _attempt < 4:
+                        time.sleep(0.1 * (2 ** _attempt))
+                except OSError as e:
+                    _err = e
+                    break
+            # Target still locked: never drop the save - keep the
+            # complete snapshot under a versioned name next to
+            # the model. Restore by renaming it over the model
+            # while the miner is stopped.
+            fallback = f"{path}.{int(time.time())}.json"
+            try:
+                os.replace(tmp, fallback)
+                log(f"D3QN save: target locked, saved versioned copy {fallback}", "warning", "dqn0")
+            except OSError as e:
+                log(f"D3QN save error: {e}", "warning", "dqn0")
 
     def load(self, path=None):
         path = path or D3QN_MODEL_JSON
+        if not os.path.exists(path) and path != D3QN_MODEL_JSON and os.path.exists(D3QN_MODEL_JSON):
+            # R42: per-miner file missing - adopt the legacy shared
+            # brain once (migration), then saves go to the per-miner file.
+            log(f"D3QN: adopting legacy model {D3QN_MODEL_JSON} for this miner", "info", "dqn0")
+            path = D3QN_MODEL_JSON
         if not os.path.exists(path):
             return False
         try:
@@ -2324,7 +2471,8 @@ class PCMiner:
             _nc = 4
         _tgt = _clamp_cpu_percent(cpu_percent if cpu_percent is not None else 50)
         self.dqn, self._agent_desc = make_agent(model_format, threads=(_nc if _tgt >= 95 else max(1, _nc - 1)))
-        self.dqn.load()
+        self.dqn.load(self._dqn_model_path())
+        self._dqn_model_id = self.miner_id
 
         self.nav_task = None
         self._recovery_task = None  # R35 M2: reconnect task (never the nav task itself)
@@ -2347,6 +2495,11 @@ class PCMiner:
         self._sync_waiting = False
         self._sync_error = None
         self._sync_failures = 0
+        # R49-SYNC-RECOVERY: consecutive state-sync TIMEOUTS only.
+        # Reset on any success and on any refusal (a refusal is
+        # a reply, so the channel is alive). Reaching
+        # SYNC_MAX_CONSECUTIVE_TIMEOUTS forces a reconnect.
+        self._sync_consec_timeouts = 0
         self._node_err_last_log = 0.0
         self._backoff_n = 0
         self._nav_start_time = 0.0
@@ -2379,7 +2532,8 @@ class PCMiner:
             _pw = max(0, int(proc_workers))
         self._pool = _ComputePool(_pw) if _pw >= 1 else None
         self._pool_task = None
-        self._cpu_below_hinted = False
+        self._cpu_below_key = None
+        self._cpu_below_at = 0.0
         if self._pool is not None:
             self._cpu_max_pow = max(self._cpu_max_pow, self._pool.workers)
         self.cpu_percent = _clamp_cpu_percent(
@@ -2457,6 +2611,26 @@ class PCMiner:
                 pass
             self.ws = None
 
+    def _dqn_model_path(self):
+        # R42: the model file follows the CURRENT miner_id, so a miner
+        # that falls back to _genius_2 gets its own brain, not miner 1's.
+        if isinstance(self.dqn, D3QNAgent):
+            return d3qn_model_path(self.miner_id)
+        if getattr(self.dqn, "model_format", "json") == "pt":
+            return dqn_model_path(self.miner_id, "pt")
+        return dqn_model_path(self.miner_id, "json")
+
+    def _reload_dqn_for_current_id(self):
+        # R42: the miner_id can change at registration (duplicate ->
+        # _genius_2) after the agent was constructed and loaded with the
+        # base id. Reload the brain for the CURRENT id so this miner
+        # never trains on another miner's brain. No-op when the id
+        # did not change (the common single-miner case).
+        if getattr(self, "_dqn_model_id", None) == self.miner_id:
+            return
+        self.dqn.load(self._dqn_model_path())
+        self._dqn_model_id = self.miner_id
+
     def _bump_miner_id(self):
         # R15: the node rejected this miner_id as already connected from
         # another device. Retry with a distinct id so this instance gets
@@ -2466,13 +2640,14 @@ class PCMiner:
         log(f"Miner ID already connected - retrying as {self.miner_id}", "warning", "net0")
 
     async def register(self):
-        # R17: reset to the base id only on a reconnect after a live
-        # session, so the suffix does not climb forever across
-        # reconnects. A miner still trying to get in (never registered)
-        # keeps its bumped id, or a second device could never get in.
-        if self._ever_registered:
-            self.miner_id = self._base_miner_id
-            self._id_suffix = 1
+        # R50 (recovery-identity): do NOT reset to the base id on a
+        # reconnect. A plain reconnect mints no new suffix, so keeping
+        # the current (possibly suffixed) id cannot climb; the suffix
+        # only grows on a genuine "already connected" bump in
+        # _bump_miner_id. Resetting abandons the suffixed identity
+        # and its maze, and collides with a live base holder if one
+        # exists. (R17's climb concern is answered by the bump path,
+        # not by the reset.)
         # RECONNECT-RACE-1: no move loop may run while (re)authenticating.
         self._stop_navigate("register")
         # POLISH-5: retry the base id once before bumping to _2.
@@ -2584,12 +2759,36 @@ class PCMiner:
             # too short - the miner times out while the node is still
             # generating. Wait long enough for a cold grown maze.
             deadline_loop = time.time() + 240
+            # R51-MINERSTOP-2: slice the wait so a channel that
+            # answers NOTHING after the challenge is abandoned
+            # promptly on a re-registration (a warm maze_init
+            # follows "registered" in seconds; 30 s of total
+            # silence means the node is not answering at all --
+            # the flood's 1011 wall, where the miner otherwise
+            # burned ~100 s per attempt on the websockets ping
+            # timeout). ANY message disarms the abort for this
+            # registration: a cold grown maze legitimately takes
+            # 105-174 s AFTER "registered" arrives (R40-2), so
+            # once "registered" (or anything) has arrived the
+            # full 240 s maze_init wait governs. First
+            # registrations keep the full 240 s in any case.
+            _reg_silent_since = time.time()
+            _reg_got_reply = False
             while time.time() < deadline_loop:
                 try:
-                    raw = await asyncio.wait_for(self.ws.recv(), timeout=deadline_loop - time.time())
+                    raw = await asyncio.wait_for(
+                        self.ws.recv(),
+                        timeout=min(30.0, deadline_loop - time.time()))
                 except asyncio.TimeoutError:
-                    log(f"{_c(RED, 'Registration timed out after challenge')}", "error", "net0")
-                    return False, False
+                    if (getattr(self, "_ever_registered", False)
+                            and not _reg_got_reply
+                            and time.time() - _reg_silent_since >= 30.0):
+                        log(f"{_c(RED, 'Registration stalled after challenge')}: no reply in 30 s -- retrying", "error", "net0")
+                        return False, False
+                    if time.time() >= deadline_loop:
+                        log(f"{_c(RED, 'Registration timed out after challenge')}", "error", "net0")
+                        return False, False
+                    continue
                 except (websockets.exceptions.ConnectionClosed, OSError) as e:
                     # R30: the node may close the WS while it generates a grown
                     # maze for MAZE_INIT (cold, ~174 s at size 22, past the 60 s
@@ -2597,6 +2796,7 @@ class PCMiner:
                     # return False so run() retries (the maze is warm then).
                     log(f"{_c(RED, 'Registration connection closed after challenge')}: {e}", "error", "net0")
                     return False, False
+                _reg_got_reply = True
                 final_data = json.loads(raw)
                 ft = final_data.get("type")
                 if ft == "maze_init":
@@ -2732,18 +2932,71 @@ class PCMiner:
                 # instead of waiting the full 15 s, then back off
                 # (1 s, 2 s, 4 s, 8 s cap + jitter).
                 self._sync_failures = getattr(self, "_sync_failures", 0) + 1
+                # R49-SYNC-RECOVERY: a refusal IS a reply -- the
+                # channel is alive, so it does not count toward
+                # the dead-channel consecutive-timeout bound.
+                self._sync_consec_timeouts = 0
                 log(f"State sync refused for {self.miner_id[-8:]}: {self._sync_error} — backing off", "warning", "net0")
                 await asyncio.sleep(min(1.0 * (2 ** min(self._sync_failures, 3)), 8.0) + random.uniform(0, 0.5))
                 return
             self._sync_failures = 0
+            self._sync_consec_timeouts = 0
         except asyncio.TimeoutError:
             self._sync_failures = getattr(self, "_sync_failures", 0) + 1
+            self._sync_consec_timeouts = getattr(self, "_sync_consec_timeouts", 0) + 1
             log(f"State sync timed out for {self.miner_id[-8:]}", "warning", "net0")
+            if self._sync_consec_timeouts >= SYNC_MAX_CONSECUTIVE_TIMEOUTS:
+                # R49-SYNC-RECOVERY: the channel has now ignored
+                # SYNC_MAX_CONSECUTIVE_TIMEOUTS x MOVE_TIMEOUT of
+                # get_maze_state (re-sent every SYNC_RESEND_INTERVAL).
+                # Stop re-requesting on it: skip the backoff sleep
+                # and force a fresh reconnect + re-register instead.
+                # The counter resets here so the fresh session
+                # starts clean.
+                _n = self._sync_consec_timeouts
+                self._sync_consec_timeouts = 0
+                await self._force_sync_recovery(_n)
+                return
             await asyncio.sleep(min(1.0 * (2 ** min(self._sync_failures, 3)), 8.0) + random.uniform(0, 0.5))
         except Exception as e:
             log(f"State sync error for {self.miner_id[-8:]}: {e}", "warning", "net0")
         finally:
             self._sync_waiting = False
+
+    async def _force_sync_recovery(self, timeouts):
+        """R49-SYNC-RECOVERY: abandon a dead sync channel and reconnect.
+
+        Called from _request_state_sync_wait after
+        SYNC_MAX_CONSECUTIVE_TIMEOUTS consecutive sync timeouts: the
+        channel has not answered get_maze_state for ~60 s despite
+        re-sends, so re-requesting on it is pointless. Drops the
+        socket (ws=None makes the nav loop exit at its top check)
+        and schedules the existing R35 M2 _recovery_reconnect() on
+        its own task (connect + re-register gets a fresh maze_init);
+        its _stop_navigate() cancels the nav task if it is still
+        running. Never raises: a failed trigger must not wedge the
+        nav loop -- the 3-move-timeout path remains as a backstop.
+        No-op when a recovery is already running.
+        """
+        try:
+            _rt = getattr(self, "_recovery_task", None)
+            if _rt is not None and not _rt.done():
+                log("[R49-SYNC-RECOVERY] recovery already running -- skipping duplicate", "warning", "net0")
+                return
+            log(f"[R49-SYNC-RECOVERY] {timeouts} consecutive state-sync timeouts -- abandoning channel, reconnecting", "warning", "net0")
+            _ws = self.ws
+            self.ws = None
+            self.registered = False
+            self.round_active = False
+            self.needs_reinit = True
+            if _ws is not None:
+                try:
+                    await asyncio.wait_for(_ws.close(), timeout=2)
+                except Exception:
+                    pass
+            self._recovery_task = asyncio.create_task(self._recovery_reconnect())
+        except Exception as e:
+            log(f"[R49-SYNC-RECOVERY] recovery trigger failed: {e}", "error", "net0")
 
     async def solve_pow_async(self, seed, difficulty):
         loop = asyncio.get_event_loop()
@@ -2861,8 +3114,9 @@ class PCMiner:
                     f"(pow_pending), not a rate limit ({_rl_note}). " + _tail)
         _nt = getattr(self, "nav_task", None)
         if _nt is None or _nt.done():
-            return (_head + "no useful work available -- nav task not running while "
-                    f"round_active, not a rate limit ({_rl_note}). " + _tail)
+            return (_head + "no useful work available -- nav task not running "
+                    f"(round_active={bool(getattr(self, 'round_active', False))}) while "
+                    f"registered with a maze, not a rate limit ({_rl_note}). " + _tail)
         if _rl_recent:
             return (_head + "no useful work available right now; a rate-limit "
                     "response was seen within the last 5 minutes, but with no "
@@ -2870,6 +3124,34 @@ class PCMiner:
                     "current idle moment. " + _tail)
         return (_head + "no useful work available right now and no rate-limit "
                 "replies have been seen, so this is not evidence of throttling. " + _tail)
+
+    def _cpu_idle_key(self):
+        """R51-MINERSTOP-3: short key for the current idle reason,
+        mirroring _cpu_below_message's branch order so the governor
+        can re-log when the reason CHANGES (and repeat it while it
+        persists) instead of the old one-shot _cpu_below_hinted.
+        Pure apart from attribute reads; unit-testable."""
+        try:
+            _backoff = float(getattr(self, "_pace_backoff", 1.0))
+        except (TypeError, ValueError):
+            _backoff = 1.0
+        _last_move = float(getattr(self, "_last_move_time", 0.0) or 0.0)
+        _recent_move = _last_move > 0.0 and (time.time() - _last_move) < 60.0
+        _rl_recent = (time.time() - float(getattr(self, "_rate_limited_seen_at", 0.0) or 0.0)) < 300.0
+        if _backoff > 1.0 and _recent_move:
+            return "rate-limited"
+        if not getattr(self, "registered", False):
+            return "unregistered"
+        if getattr(self, "maze", None) is None:
+            return "no-maze"
+        if getattr(self, "pow_pending", False):
+            return "pow-pending"
+        _nt = getattr(self, "nav_task", None)
+        if _nt is None or _nt.done():
+            return "nav-dead-round_active-" + ("on" if getattr(self, "round_active", False) else "off")
+        if _rl_recent:
+            return "idle-rate-limit-seen"
+        return "idle-unknown"
 
     async def _cpu_governor_loop(self):
         """CPU-TARGET-1: every 2s, measure process CPU% and nudge intensity
@@ -2907,13 +3189,45 @@ class PCMiner:
                         f"PoW x{_w}{' procs' if _pu else ' threads'}, train batch {self._train_batch(inten)}, "
                         f"demos {self._synth_total}{_ags})",
                         "info", "sys0")
-                    if inten >= 0.99 and pct < _t * 0.85 and not getattr(self, "_cpu_below_hinted", False):
-                        self._cpu_below_hinted = True
-                        # R35 M4: the old text blamed the node's rate
-                        # limits on any idle moment; the governor has
-                        # no throttling input. Pick the text from
-                        # observed state (see _cpu_below_message).
-                        log(self._cpu_below_message(pct, _t), "info", "sys0")
+                    if inten >= 0.99 and pct < _t * 0.85:
+                        # R51-MINERSTOP-3: the old one-shot hint
+                        # (_cpu_below_hinted) fired once per process
+                        # and then stayed silent through an hour-long
+                        # stall, leaving only the CPU line (Xaver's
+                        # live symptom). Re-log when the diagnosed
+                        # reason changes, and repeat every 120 s
+                        # while the same reason persists; a non-idle
+                        # tick clears the stored reason so the next
+                        # idle episode logs at once.
+                        # Idle gate (added after the live run showed
+                        # the repeat firing every 120 s DURING normal
+                        # mining: CPU often sits below target while
+                        # the miner is winning blocks, and the hint
+                        # text claims 'no useful work available').
+                        # Only log when there has been no move
+                        # activity for >= 60 s, or when the reason is
+                        # rate-limiting (informative even with recent
+                        # moves). _last_move_time is refreshed on
+                        # navigate() start and on every move ack.
+                        _key = self._cpu_idle_key()
+                        _lm = float(getattr(self, "_last_move_time", 0.0) or 0.0)
+                        _idle_for = (time.time() - _lm) if _lm > 0.0 else 1e9
+                        if _idle_for < 60.0 and _key != "rate-limited":
+                            self._cpu_below_key = None
+                        else:
+                            _now = time.time()
+                            _last_key = getattr(self, "_cpu_below_key", None)
+                            _last_t = float(getattr(self, "_cpu_below_at", 0.0) or 0.0)
+                            if _key != _last_key or (_now - _last_t) >= 120.0:
+                                self._cpu_below_key = _key
+                                self._cpu_below_at = _now
+                                # R35 M4: the old text blamed the node's rate
+                                # limits on any idle moment; the governor has
+                                # no throttling input. Pick the text from
+                                # observed state (see _cpu_below_message).
+                                log(self._cpu_below_message(pct, _t), "info", "sys0")
+                    else:
+                        self._cpu_below_key = None
             except (asyncio.CancelledError, GeneratorExit):
                 break
             except Exception:
@@ -3183,7 +3497,7 @@ class PCMiner:
                 _busy = time.perf_counter() - _t0
                 if time.time() - _last_save > 30.0:
                     _last_save = time.time()
-                    self.dqn.save()
+                    self.dqn.save(self._dqn_model_path())
             except (websockets.exceptions.ConnectionClosed, OSError, json.JSONDecodeError) as e:
                 log(f"Training error: {e}", "warning", "dqn0")
             except Exception as e:
@@ -3798,7 +4112,7 @@ class PCMiner:
                 if consecutive_timeouts >= 3:
                     log(f"Persistent stall ({consecutive_timeouts} timeouts) — attempting recovery", "warning", "net0")
                     try:
-                        if self.ws and self.ws.open:
+                        if _ws_is_open(self.ws):
                             await self.ws.close()
                     except Exception:
                         pass
@@ -3812,7 +4126,13 @@ class PCMiner:
                     # died with CancelledError before re-registering.
                     # Run the reconnect on its own task and let this
                     # nav loop return cleanly instead.
-                    self._recovery_task = asyncio.create_task(self._recovery_reconnect())
+                    # R49-SYNC-RECOVERY: _request_state_sync_wait
+                    # above may already have scheduled a recovery (2
+                    # consecutive sync timeouts); never run two
+                    # reconnects at once.
+                    _rt = getattr(self, "_recovery_task", None)
+                    if _rt is None or _rt.done():
+                        self._recovery_task = asyncio.create_task(self._recovery_reconnect())
                     return
                 # POLISH-6: an elif consecutive_timeouts >= 3
                 # was here; it was unreachable — the if >= 3
@@ -3825,7 +4145,7 @@ class PCMiner:
 
             await asyncio.sleep(0.05)
 
-        self.dqn.save()
+        self.dqn.save(self._dqn_model_path())
 
     # ---- SEAL-1 ------------------------------------------------------------
     def _cell_ok(self, w):
@@ -4016,7 +4336,7 @@ class PCMiner:
         if msg_type == "maze_init":
             self.block_id = data["block_id"]
             self.size = data["size"]
-            self.maze = data["maze"]
+            self.maze = _maze_from_wire(data["maze"], data.get("size"))
             self.start = tuple(data["start"])
             self.current = self.start
             self.goal = tuple(data["goal"])
@@ -4066,8 +4386,9 @@ class PCMiner:
             if state.get("maze"):
                 _old, _old_n = self.maze, self.size
                 _root = state.get("mazeroot")
-                _same = bool(_root and _root == self._maze_root and _old and len(_old) == len(state["maze"]))
-                self.maze = state["maze"]
+                _new_maze = _maze_from_wire(state["maze"], state.get("size"))
+                _same = bool(_root and _root == self._maze_root and _old and len(_old) == len(_new_maze))
+                self.maze = _new_maze
                 self.size = state.get("size", self.size)
                 if _root:
                     self._maze_root = _root
@@ -4139,7 +4460,7 @@ class PCMiner:
                     log(f"{_c(RED, 'Ghost caught you!')} Maze shrunk to {st['newsize']}\u00b3", "warning", "pog0")
                     self.size = safe_int(st["newsize"], self.size)
                     if data.get("maze"):
-                        self.maze = data["maze"]
+                        self.maze = _maze_from_wire(data["maze"], data.get("size") or self.size)
                     if data.get("start"):
                         self.current = tuple(data["start"])
                     if data.get("goal"):
@@ -4334,6 +4655,18 @@ class PCMiner:
                 except (websockets.exceptions.ConnectionClosed, OSError):
                     pass
 
+    def _stuck_reason(self):
+        """R51-MINERSTOP-3: short human reason for a registered-but-idle
+        miner, for the keepalive stuck watchdog. Pure apart from reads."""
+        if getattr(self, "pow_pending", False):
+            return "waiting on a wall-hit solve (pow_pending)"
+        _nt = getattr(self, "nav_task", None)
+        if _nt is None or _nt.done():
+            if not getattr(self, "round_active", False):
+                return "nav not running, no round active (round_active False) -- waiting for maze_init after re-registration"
+            return "nav task not running while round_active"
+        return "nav running but no accepted move recently"
+
     async def keepalive_monitor(self):
         while self.running:
             await asyncio.sleep(10)
@@ -4355,6 +4688,28 @@ class PCMiner:
                             pass
                         if self.nav_task is None or self.nav_task.done():
                             self.nav_task = asyncio.create_task(self.navigate())
+                elif self.maze and self.current != self.goal:
+                    # R51-MINERSTOP-3: registered with a maze but no
+                    # round active and no nav task -- e.g. waiting for
+                    # maze_init after a re-registration. Do NOT restart
+                    # nav here (no round to navigate); the recovery is
+                    # the re-registration retry (240 s bound). Say why,
+                    # repeatedly, so the stall is visible instead of
+                    # just CPU lines: the governor hint alone is not
+                    # enough, because a stuck miner can burn its whole
+                    # CPU budget on D3QN training, which suppresses the
+                    # CPU-below-target condition entirely.
+                    _nt = getattr(self, "nav_task", None)
+                    if _nt is None or _nt.done():
+                        _key = self._cpu_idle_key()
+                        _now = time.time()
+                        _last_key = getattr(self, "_stuck_key", None)
+                        _last_t = float(getattr(self, "_stuck_at", 0.0) or 0.0)
+                        if _key != _last_key or (_now - _last_t) >= 120.0:
+                            self._stuck_key = _key
+                            self._stuck_at = _now
+                            _age = _now - float(getattr(self, "_last_move_time", 0.0) or 0.0)
+                            log(f"[R51-MINERSTOP] miner idle {max(_age, 0.0):.0f}s, no nav task -- {self._stuck_reason()}", "warning", "pog0")
 
     async def _start_pool(self):
         """Spawn + warm the worker processes in the background (PoW uses the
@@ -4400,7 +4755,7 @@ class PCMiner:
 
             if getattr(self, '_recovery_done', False):
                 self._recovery_done = False
-                if self.ws and self.ws.open and self.registered:
+                if _ws_is_open(self.ws) and self.registered:
                     log("Recovery connection active, resuming message loop", "info", "net0")
                     try:
                         active_ws = self.ws
@@ -4447,6 +4802,21 @@ class PCMiner:
                     _cur = self.node_url
                     self._node_candidates = deque([u for u in _fresh if u != _cur])
 
+            # R51-MINERSTOP-1: a recovery reconnect owns the
+            # (re)connect while it is alive. _recovery_done is
+            # set only after register() returns, and register()
+            # waits up to 240 s for maze_init -- without this,
+            # run() wakes from its reconnect backoff after ~5 s,
+            # calls connect(), and closes the recovery's live,
+            # registered socket (connect() closes self.ws first),
+            # killing the in-flight registration. Poll until the
+            # recovery task finishes, then loop: a successful
+            # recovery takes the _recovery_done branch above; a
+            # failed one lets run() reconnect itself below.
+            _rt = getattr(self, "_recovery_task", None)
+            if _rt is not None and not _rt.done():
+                await asyncio.sleep(1.0)
+                continue
             if not await self.connect(self.node_url):
                 _record_peer_fail(self.node_url)
                 self.reconn_attempts += 1
@@ -4470,6 +4840,7 @@ class PCMiner:
             if await self.register():
                 _record_peer_ok(self.node_url)
                 self.registered = True
+                self._reload_dqn_for_current_id()
                 active_ws = self.ws
                 try:
                     async for msg in active_ws:
@@ -4548,7 +4919,7 @@ class PCMiner:
                     await task
                 except (asyncio.CancelledError, Exception):
                     pass
-        self.dqn.save()
+        self.dqn.save(self._dqn_model_path())
         self._train_executor.shutdown(wait=False)
         self._pqc_executor.shutdown(wait=False)
         self._sign_executor.shutdown(wait=False)
