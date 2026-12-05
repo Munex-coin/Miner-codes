@@ -12,6 +12,7 @@ import sys, os, re, time, json, base64, hashlib, secrets, random, asyncio, argpa
 import urllib.request
 from datetime import datetime
 from collections import deque
+from typing import Any, List, Optional, Tuple
 import websockets
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives import hashes, serialization
@@ -460,6 +461,706 @@ def _keccak256(data: bytes) -> bytes:
         return h.digest()
     except ImportError:
         raise ImportError("Install eth_utils or pycryptodome for Keccak-256")
+
+# ---------------------------------------------------------------------------
+# R63: verbatim port of the node maze generation.
+# See _local_gen_dense below. Bit-identical output (same seed/size/
+# density/turb => same maze, same maze_root).
+# ---------------------------------------------------------------------------
+MIN_MAZE_SIZE = 5
+# Placeholder only: Maze3DGenerator.generate() (never called by
+# _generate_maze_pure) uses it as a default argument.
+WALL_DENSITY_3D = 0.5
+
+class ConsensusRng:
+    """Deterministic hash-based random stream for consensus. Never use Python random."""
+    def __init__(self, seed: bytes):
+        self.seed = seed
+        self.counter = 0
+
+    def bytes(self, length: int) -> bytes:
+        output = bytearray()
+        while len(output) < length:
+            output.extend(_keccak256(
+                b"MCXPOGRNGV1"
+                + self.seed
+                + self.counter.to_bytes(8, "big")
+            ))
+            self.counter += 1
+        return bytes(output[:length])
+
+    def randbelow(self, upper: int) -> int:
+        if upper <= 0:
+            raise ValueError("upper must be positive")
+        limit = (1 << 256) - ((1 << 256) % upper)
+        while True:
+            value = int.from_bytes(self.bytes(32), "big")
+            if value < limit:
+                return value % upper
+
+
+def _valid_maze_size(v):
+    """MAZE-MIN-1 (MCX80): single maze-dimension invariant — an int never
+    below MIN_MAZE_SIZE (5 = 5x5x5 = 125 cells). Returns the int, or None
+    for anything else (non-ints, bools, non-integral floats, undersized).
+    Callers reject (verify) or skip/quarantine (apply/load); nobody
+    clamps-and-continues a consensus input."""
+    try:
+        if isinstance(v, bool):
+            return None
+        n = int(v)
+        if isinstance(v, float) and float(n) != float(v):
+            return None
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if n < MIN_MAZE_SIZE:
+        return None
+    return n
+
+
+class SparseMaze:
+    """Sparse maze representation — stores only wall coordinates as a set.
+    Supports the same maze[z][y][x] indexing as dense lists."""
+    __slots__ = ('walls', 'size')
+    def __init__(self, walls: set, size: int):
+        self.walls = walls
+        self.size = size
+    def __getitem__(self, z):
+        return _SparseZRow(self.walls, self.size, z)
+    def __len__(self):
+        return self.size
+
+
+def dense_to_sparse(maze) -> SparseMaze:
+    """Convert dense 3D maze to SparseMaze."""
+    size = len(maze)
+    walls = set()
+    for z in range(size):
+        for y in range(size):
+            for x in range(size):
+                if maze[z][y][x]:
+                    walls.add((x, y, z))
+    return SparseMaze(walls, size)
+
+
+def sparse_to_dense(sparse: SparseMaze) -> list:
+    """Convert SparseMaze back to dense 3D list."""
+    size = sparse.size
+    maze = [[[False] * size for _ in range(size)] for _ in range(size)]
+    for x, y, z in sparse.walls:
+        maze[z][y][x] = True
+    return maze
+
+
+def dense_to_open_list(maze) -> list:
+    """R54 (SPARSE-WIRE-1): compact wire form of a dense maze - the open
+    cells as [x, y, z] triples. The maze is ~65% walls, so a walls list
+    is BIGGER than the dense array (measured: sparse-walls JSON is
+    13-23% larger than dense); the open cells are the minority (~35%)
+    and about half the dense JSON size. The miner rebuilds the identical
+    dense maze from this list (all walls, then clear the open cells).
+    """
+    size = len(maze)
+    return [[x, y, z] for z in range(size) for y in range(size) for x in range(size)
+            if not maze[z][y][x]]
+
+
+class Maze3DGenerator:
+    @staticmethod
+    def generate(seed: str, size: int, density: float = WALL_DENSITY_3D) -> List[List[List[bool]]]:
+        attempts = 0
+        while attempts < 20:
+            rng = random.Random(seed + str(attempts))
+            maze = [[[True] * size for _ in range(size)] for _ in range(size)]
+
+            def carve(x0, y0, z0, x1, y1, z1):
+                width, depth, height = x1 - x0, y1 - y0, z1 - z0
+                if min(width, depth, height) <= 2:
+                    for z in range(z0, z1):
+                        for y in range(y0, y1):
+                            for x in range(x0, x1):
+                                maze[z][y][x] = False
+                    return
+                axis = max(range(3), key=lambda idx: (x1, y1, z1)[idx] - (x0, y0, z0)[idx])
+                bounds = [(x0, x1), (y0, y1), (z0, z1)]
+                low, high = bounds[axis]
+                split = rng.randrange(low + 1, high - 1)
+                bounds_a = [list(b) for b in bounds]
+                bounds_b = [list(b) for b in bounds]
+                bounds_a[axis][1] = split
+                bounds_b[axis][0] = split + 1
+                carve(*[v for pair in bounds_a for v in pair])
+                carve(*[v for pair in bounds_b for v in pair])
+                passage = [rng.randrange(start, end) for start, end in bounds]
+                passage[axis] = split
+                maze[passage[2]][passage[1]][passage[0]] = False
+                adj = passage.copy()
+                adj[axis] += 1
+                maze[adj[2]][adj[1]][adj[0]] = False
+
+            carve(0, 0, 0, size, size, size)
+
+            maze[0][0][0] = False
+            maze[size - 1][size - 1][size - 1] = False
+
+            if Maze3DGenerator.is_connected(maze, (0,0,0), (size-1,size-1,size-1)):
+                extra = int(size * size * size * 0.03)
+                for _ in range(extra):
+                    x = rng.randrange(0, size)
+                    y = rng.randrange(0, size)
+                    z = rng.randrange(0, size)
+                    if (x, y, z) in [(0, 0, 0), (size-1, size-1, size-1)]:
+                        continue
+                    if not maze[z][y][x]:
+                        maze[z][y][x] = True
+                        if not Maze3DGenerator.is_connected(maze, (0,0,0), (size-1,size-1,size-1)):
+                            maze[z][y][x] = False
+                return maze
+            attempts += 1
+
+        return [[[False] * size for _ in range(size)] for _ in range(size)]
+
+    @staticmethod
+    def is_connected(maze,
+                      start: Tuple[int, int, int],
+                      goal: Tuple[int, int, int],
+                      total_open=None) -> bool:
+        if isinstance(maze, SparseMaze):
+            size = maze.size
+            walls = maze.walls
+            is_wall = lambda x, y, z: (x, y, z) in walls
+        else:
+            size = len(maze)
+            is_wall = lambda x, y, z: maze[z][y][x]
+        visited = {start}
+        queue = deque([start])
+        while queue:
+            x, y, z = queue.popleft()
+            for dx, dy, dz in DIRS_3D.values():
+                nx, ny, nz = x + dx, y + dy, z + dz
+                if (0 <= nx < size and 0 <= ny < size and 0 <= nz < size
+                        and (nx, ny, nz) not in visited and not is_wall(nx, ny, nz)):
+                    visited.add((nx, ny, nz))
+                    queue.append((nx, ny, nz))
+        # R35 (N2b): the caller may pass the open count
+        # (maintained across the generation loops in
+        # _generate_maze_pure) so a full O(N) recount is not
+        # done per call. Default None keeps the old behaviour
+        # for every other caller.
+        if total_open is None:
+            total_open = size * size * size - len(walls) if isinstance(maze, SparseMaze) else sum(1 for zz in range(size) for yy in range(size) for xx in range(size) if not maze[zz][yy][xx])
+        return len(visited) == total_open
+
+    @staticmethod
+    def _wall_keeps_connected(maze, size, x, y, z):
+        """R35 (N2): articulation test — does walling the open cell
+        (x, y, z) keep the maze connected? Bit-identical to
+        is_connected(maze, start, goal) AFTER the wall is placed,
+        given the invariant that the maze was connected BEFORE the
+        wall was placed. That invariant holds at every call site in
+        _generate_maze_pure: the carve check (full is_connected) or
+        the fully-open fallback establishes it, and each loop only
+        keeps walls that preserve it (induction over attempts).
+        The cell is never start or goal (both loops exclude them),
+        so start and goal stay open.
+
+        Adding a wall at c disconnects the open-cell graph IFF c is
+        an articulation point of that graph. So: BFS from one open
+        neighbour of c in the graph-without-c, stopping as soon as
+        every other open neighbour of c is visited. In the common
+        (still-connected) case that visits a handful of cells
+        instead of all ~1,700-3,375. Fast path: a cell with exactly
+        one open neighbour is a leaf — no path between two other
+        open cells can pass through it — accept with no BFS. Fall
+        back to the full is_connected check when the invariant
+        cannot hold (0 open neighbours: an isolated open cell cannot
+        occur in a connected maze whose start and goal are open and
+        distinct, so this means the invariant already failed).
+        No RNG is consumed, so the generation stream is untouched.
+        """
+        _nbrs = []
+        for _dx, _dy, _dz in DIRS_3D.values():
+            _nx, _ny, _nz = x + _dx, y + _dy, z + _dz
+            if 0 <= _nx < size and 0 <= _ny < size and 0 <= _nz < size and not maze[_nz][_ny][_nx]:
+                _nbrs.append((_nx, _ny, _nz))
+        if not _nbrs:
+            return Maze3DGenerator.is_connected(maze, (0, 0, 0), (size - 1, size - 1, size - 1))
+        if len(_nbrs) == 1:
+            return True
+        _targets = set(_nbrs[1:])
+        _visited = {_nbrs[0]}
+        _queue = deque([_nbrs[0]])
+        while _queue:
+            _cx, _cy, _cz = _queue.popleft()
+            for _dx, _dy, _dz in DIRS_3D.values():
+                _nx, _ny, _nz = _cx + _dx, _cy + _dy, _cz + _dz
+                if (0 <= _nx < size and 0 <= _ny < size and 0 <= _nz < size
+                        and (_nx, _ny, _nz) not in _visited and not maze[_nz][_ny][_nx]):
+                    _visited.add((_nx, _ny, _nz))
+                    if (_nx, _ny, _nz) in _targets:
+                        _targets.discard((_nx, _ny, _nz))
+                        if not _targets:
+                            return True
+                    _queue.append((_nx, _ny, _nz))
+        return False
+
+    @staticmethod
+    def open_cells(maze) -> List[Tuple[int, int, int]]:
+        if isinstance(maze, SparseMaze):
+            size = maze.size
+            walls = maze.walls
+            return [(x, y, z) for z in range(size) for y in range(size) for x in range(size)
+                    if (x, y, z) not in walls]
+        else:
+            size = len(maze)
+            return [(x, y, z) for z in range(size) for y in range(size) for x in range(size)
+                    if not maze[z][y][x]]
+
+    @staticmethod
+    def bfs_distance(maze,
+                     start: Tuple[int, int, int],
+                     goal: Tuple[int, int, int]) -> Optional[int]:
+        """Return shortest path length from start to goal, or None if unreachable."""
+        if isinstance(maze, SparseMaze):
+            size = maze.size
+            walls = maze.walls
+            is_wall = lambda x, y, z: (x, y, z) in walls
+        else:
+            size = len(maze)
+            is_wall = lambda x, y, z: maze[z][y][x]
+        if not (0 <= start[0] < size and 0 <= start[1] < size and 0 <= start[2] < size):
+            return None
+        if not (0 <= goal[0] < size and 0 <= goal[1] < size and 0 <= goal[2] < size):
+            return None
+        if is_wall(start[0], start[1], start[2]) or is_wall(goal[0], goal[1], goal[2]):
+            return None
+        visited = {start}
+        queue = deque([(start, 0)])
+        while queue:
+            (x, y, z), dist = queue.popleft()
+            if (x, y, z) == goal:
+                return dist
+            for dx, dy, dz in DIRS_3D.values():
+                nx, ny, nz = x + dx, y + dy, z + dz
+                if (0 <= nx < size and 0 <= ny < size and 0 <= nz < size
+                        and (nx, ny, nz) not in visited and not is_wall(nx, ny, nz)):
+                    visited.add((nx, ny, nz))
+                    queue.append(((nx, ny, nz), dist + 1))
+        return None
+
+
+DIRS_3D = {
+    "east":  (1, 0, 0),
+    "west":  (-1, 0, 0),
+    "north": (0, 1, 0),
+    "south": (0, -1, 0),
+    "up":    (0, 0, 1),
+    "down":  (0, 0, -1),
+}
+
+
+_MAZE_BIT_MASKS = {}
+
+
+def _maze_bit_masks(size):
+    # R51-IMPORT-1: per-axis boundary masks for the bitset BFS below,
+    # cached by size (they depend only on size). Bit i = cell
+    # (x, y, z) with i = (z*size+y)*size+x; NOT_X0 has the bits whose
+    # x > 0, etc. A shift that lands on a masked-out bit crossed a
+    # maze boundary and is not a real neighbour move.
+    got = _MAZE_BIT_MASKS.get(size)
+    if got is not None:
+        return got
+    not_x0 = not_xmax = not_y0 = not_ymax = not_z0 = not_zmax = 0
+    for z in range(size):
+        for y in range(size):
+            for x in range(size):
+                b = 1 << ((z * size + y) * size + x)
+                if x > 0:
+                    not_x0 |= b
+                if x < size - 1:
+                    not_xmax |= b
+                if y > 0:
+                    not_y0 |= b
+                if y < size - 1:
+                    not_ymax |= b
+                if z > 0:
+                    not_z0 |= b
+                if z < size - 1:
+                    not_zmax |= b
+    got = (not_x0, not_xmax, not_y0, not_ymax, not_z0, not_zmax)
+    _MAZE_BIT_MASKS[size] = got
+    return got
+
+
+def _wall_keeps_connected_bits(open_wo_c, size, x, y, z, masks):
+    # R51-IMPORT-1: the Maze3DGenerator._wall_keeps_connected
+    # articulation predicate, evaluated by bitset BFS over an int
+    # bitmask of open cells (candidate wall cell already cleared).
+    # Bit-identical decision: this test consumes no RNG, so the
+    # generation RNG stream is untouched; walling disconnects the
+    # open graph iff the candidate cell is an articulation point,
+    # iff its open neighbours fall in different components of the
+    # graph without it. The old BFS returns True iff every other
+    # open neighbour is reachable from the first; this BFS returns
+    # True iff all open neighbours end up in one component (same
+    # predicate), and False iff the frontier empties first (same
+    # predicate). Returns None when the cell has no open neighbours:
+    # the old code falls back to a full is_connected check there,
+    # and the caller does the same (that case cannot occur in a
+    # connected maze whose start and goal are open and distinct).
+    c = (z * size + y) * size + x
+    nbrs = []
+    if x > 0 and (open_wo_c >> (c - 1)) & 1:
+        nbrs.append(c - 1)
+    if x < size - 1 and (open_wo_c >> (c + 1)) & 1:
+        nbrs.append(c + 1)
+    if y > 0 and (open_wo_c >> (c - size)) & 1:
+        nbrs.append(c - size)
+    if y < size - 1 and (open_wo_c >> (c + size)) & 1:
+        nbrs.append(c + size)
+    if z > 0 and (open_wo_c >> (c - size * size)) & 1:
+        nbrs.append(c - size * size)
+    if z < size - 1 and (open_wo_c >> (c + size * size)) & 1:
+        nbrs.append(c + size * size)
+    if not nbrs:
+        return None
+    if len(nbrs) == 1:
+        return True
+    targets = 0
+    for n in nbrs[1:]:
+        targets |= (1 << n)
+    visited = 1 << nbrs[0]
+    frontier = visited
+    not_x0, not_xmax, not_y0, not_ymax, not_z0, not_zmax = masks
+    sq = size * size
+    while frontier:
+        if visited & targets == targets:
+            return True
+        nxt = (((frontier << 1) & not_x0) | ((frontier >> 1) & not_xmax)
+               | ((frontier << size) & not_y0) | ((frontier >> size) & not_ymax)
+               | ((frontier << sq) & not_z0) | ((frontier >> sq) & not_zmax))
+        nxt &= open_wo_c
+        nxt &= ~visited
+        visited |= nxt
+        frontier = nxt
+    return False
+
+
+def _generate_maze_pure(seed_hex: str, size: int, density_ppm: int, turb_ppm: int) -> SparseMaze:
+    """R31 (F11): the pure maze-generation body of
+    PoSWConsensus._generate_deterministic_maze, extracted verbatim
+    (bit-identical). No self references; safe to run in a worker
+    process. turb_ppm is part of the cache key but does not affect
+    the maze (kept for signature compatibility)."""
+    _size = _valid_maze_size(size)
+    if _size is None:
+        raise ValueError(f"refusing to generate maze with invalid size {size!r}")
+    size = _size
+    rng = ConsensusRng(bytes.fromhex(seed_hex))
+    density = density_ppm / 1_000_000.0
+    maze = [[[True] * size for _ in range(size)] for _ in range(size)]
+
+    def carve(x0, y0, z0, x1, y1, z1):
+        width, depth, height = x1 - x0, y1 - y0, z1 - z0
+        if min(width, depth, height) <= 2:
+            for z in range(z0, z1):
+                for y in range(y0, y1):
+                    for x in range(x0, x1):
+                        maze[z][y][x] = False
+            return
+        axis = 0
+        max_dim = width
+        if depth > max_dim:
+            axis = 1; max_dim = depth
+        if height > max_dim:
+            axis = 2
+        bounds = [(x0, x1), (y0, y1), (z0, z1)]
+        low, high = bounds[axis]
+        split = rng.randbelow(high - low - 2) + low + 1
+        bounds_a = [list(b) for b in bounds]
+        bounds_b = [list(b) for b in bounds]
+        bounds_a[axis][1] = split
+        bounds_b[axis][0] = split + 1
+        carve(bounds_a[0][0], bounds_a[1][0], bounds_a[2][0],
+              bounds_a[0][1], bounds_a[1][1], bounds_a[2][1])
+        carve(bounds_b[0][0], bounds_b[1][0], bounds_b[2][0],
+              bounds_b[0][1], bounds_b[1][1], bounds_b[2][1])
+        px = rng.randbelow(x1 - x0) + x0
+        py = rng.randbelow(y1 - y0) + y0
+        pz = rng.randbelow(z1 - z0) + z0
+        passage = [px, py, pz]
+        passage[axis] = split
+        maze[passage[2]][passage[1]][passage[0]] = False
+        adj = list(passage)
+        adj[axis] += 1
+        maze[adj[2]][adj[1]][adj[0]] = False
+
+    carve(0, 0, 0, size, size, size)
+    maze[0][0][0] = False
+    maze[size - 1][size - 1][size - 1] = False
+
+    # R35 (N2b): running open-cell count, kept exact across the
+    # loops below (-1 per accepted wall) and passed to the full
+    # is_connected calls, instead of a full O(N) recount per call.
+    # The count expression is the dense branch of is_connected.
+    _r35_open = sum(1 for zz in range(size) for yy in range(size) for xx in range(size) if not maze[zz][yy][xx])
+    if not Maze3DGenerator.is_connected(maze, (0, 0, 0), (size - 1, size - 1, size - 1), total_open=_r35_open):
+        log(f"[Maze] BSP carve not connected for size={size}, retrying with dense fill fallback", "warning", "pog0")
+        maze = [[[True] * size for _ in range(size)] for _ in range(size)]
+        for z in range(size):
+            for y in range(size):
+                for x in range(size):
+                    maze[z][y][x] = False
+        maze[0][0][0] = False
+        maze[size - 1][size - 1][size - 1] = False
+        _r35_open = size * size * size
+
+    # R51-IMPORT-1: bitmask mirror of the dense maze (bit set iff the
+    # cell is open), kept in sync with the two wall loops below, plus
+    # the per-size boundary masks. The articulation test runs on this
+    # mirror instead of the tuple/set BFS; the dense maze stays the
+    # source of truth for everything else (carve, RNG, final
+    # connectivity check, sparse conversion).
+    _r51_masks = _maze_bit_masks(size)
+    _r51_open_bits = 0
+    for _r51_z in range(size):
+        for _r51_y in range(size):
+            for _r51_x in range(size):
+                if not maze[_r51_z][_r51_y][_r51_x]:
+                    _r51_open_bits |= (1 << ((_r51_z * size + _r51_y) * size + _r51_x))
+
+    def _r51_try_wall(x, y, z):
+        # FAST PATH (bit-identical): local 2-step articulation check
+        # on the dense maze. If the candidate's open neighbours are
+        # already connected via 2-step paths that avoid (x, y, z),
+        # walling it cannot disconnect the maze, so keep it without
+        # the bits BFS. Returns None when it cannot prove safety;
+        # then the original bits test runs unchanged below.
+        # The check consumes no RNG, so the stream is untouched.
+        nonlocal _r51_open_bits
+        if _local_wall_keeps_connected(maze, size, x, y, z):
+            _r51_open_bits &= ~(1 << ((z * size + y) * size + x))
+            maze[z][y][x] = True
+            return True
+        _r51_c = (z * size + y) * size + x
+        maze[z][y][x] = True
+        _r51_open_wo_c = _r51_open_bits & ~(1 << _r51_c)
+        _r51_r = _wall_keeps_connected_bidir(_r51_open_wo_c, size, x, y, z, _r51_masks)
+        if _r51_r is None:
+            _r51_r = Maze3DGenerator._wall_keeps_connected(maze, size, x, y, z)
+        if not _r51_r:
+            maze[z][y][x] = False
+            return False
+        _r51_open_bits = _r51_open_wo_c
+        return True
+
+    density_ratio = max(0.25, min(0.90, density_ppm / 1_000_000.0))
+    open_cells = [(x, y, z) for z in range(size) for y in range(size) for x in range(size)
+                   if not maze[z][y][x] and (x, y, z) not in ((0,0,0), (size-1,size-1,size-1))]
+    for i in range(len(open_cells) - 1, 0, -1):
+        j = rng.randbelow(i + 1)
+        open_cells[i], open_cells[j] = open_cells[j], open_cells[i]
+    extra = int(len(open_cells) * density_ratio)
+    for x, y, z in open_cells[:extra]:
+        # R51-IMPORT-1: bitset articulation test (same decision as
+        # the old _wall_keeps_connected call; see _r51_try_wall).
+        # On keep, the running open count drops by one (N2b).
+        if _r51_try_wall(x, y, z):
+            _r35_open -= 1
+
+    corridor_threshold = 2
+    corridor_chance = 95
+    for axis in range(3):
+        for a in range(size):
+            for b in range(size):
+                run = 0
+                for c in range(size):
+                    coords = [0, 0, 0]
+                    coords[axis] = c
+                    coords[(axis+1)%3] = a
+                    coords[(axis+2)%3] = b
+                    x, y, z = coords
+                    if not maze[z][y][x]:
+                        run += 1
+                        if run >= corridor_threshold and rng.randbelow(100) < corridor_chance:
+                            if (x, y, z) not in [(0, 0, 0), (size-1, size-1, size-1)]:
+                                # R51-IMPORT-1: bitset articulation test;
+                                # running open count drops by one on keep.
+                                if _r51_try_wall(x, y, z):
+                                    _r35_open -= 1
+                                run = 0
+                    else:
+                        run = 0
+
+    if not Maze3DGenerator.is_connected(maze, (0, 0, 0), (size - 1, size - 1, size - 1), total_open=_r35_open):
+        log(f"[Maze] Final connectivity check failed for size={size}, reverting extra walls", "warning", "pog0")
+        maze = [[[False] * size for _ in range(size)] for _ in range(size)]
+        for z in range(size):
+            for y in range(size):
+                for x in range(size):
+                    maze[z][y][x] = False
+        maze[0][0][0] = False
+        maze[size-1][size-1][size-1] = False
+
+    sparse = dense_to_sparse(maze)
+    return sparse
+
+
+def _local_wall_keeps_connected(maze, size, x, y, z):
+    """Local 2-step articulation check on the dense maze.
+
+    Returns True only if walling the open cell (x, y, z) provably
+    keeps the maze connected, else None (cannot prove -> caller runs
+    the full bits BFS). The candidate's open neighbours are linked
+    when they share an open diagonal cell (a cell adjacent to both,
+    other than the candidate). If all open neighbours end up in one
+    component through such 2-step links, the candidate is not an
+    articulation point and the wall is safe. A cell with 0 open
+    neighbours returns None (the original code falls back to the
+    full is_connected check there); a cell with exactly 1 open
+    neighbour is a leaf -> True (same as the bits BFS). No RNG.
+    """
+    nbrs = []
+    if x > 0 and not maze[z][y][x - 1]:
+        nbrs.append(0)
+    if x < size - 1 and not maze[z][y][x + 1]:
+        nbrs.append(1)
+    if y > 0 and not maze[z][y - 1][x]:
+        nbrs.append(2)
+    if y < size - 1 and not maze[z][y + 1][x]:
+        nbrs.append(3)
+    if z > 0 and not maze[z - 1][y][x]:
+        nbrs.append(4)
+    if z < size - 1 and not maze[z + 1][y][x]:
+        nbrs.append(5)
+    if not nbrs:
+        return None
+    if len(nbrs) == 1:
+        return True
+    # unit vectors for the 6 directions, in nbrs order
+    vecs = ((-1, 0, 0), (1, 0, 0), (0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1))
+    parent = list(range(len(nbrs)))
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for i in range(len(nbrs)):
+        for j in range(i + 1, len(nbrs)):
+            ux, uy, uz = vecs[nbrs[i]]
+            vx, vy, vz = vecs[nbrs[j]]
+            # neighbours on the same axis are opposite: no shared diagonal
+            if ux == -vx and uy == -vy and uz == -vz:
+                continue
+            # the shared diagonal cell: candidate + u + v
+            dx, dy, dz = x + ux + vx, y + uy + vy, z + uz + vz
+            if 0 <= dx < size and 0 <= dy < size and 0 <= dz < size and not maze[dz][dy][dx]:
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[ri] = rj
+    r0 = find(0)
+    if all(find(i) == r0 for i in range(len(nbrs))):
+        return True
+    return None
+
+
+def _local_maze_root(sparse):
+    """Same root as PoSWConsensus._calculate_maze_root for a SparseMaze."""
+    flat = bytearray()
+    size = sparse.size
+    walls = sparse.walls
+    for zz in range(size):
+        for yy in range(size):
+            for xx in range(size):
+                flat.append(1 if (xx, yy, zz) in walls else 0)
+    return _keccak256(bytes(flat)).hex()
+
+
+def _wall_keeps_connected_bidir(open_wo_c, size, x, y, z, masks):
+    """Bidirectional version of _wall_keeps_connected_bits.
+
+    Same predicate (True iff every open neighbour of (x, y, z) is
+    reachable from the first open neighbour in the graph without the
+    candidate cell; False iff some neighbour is unreachable; None iff
+    no open neighbours), decided faster. Forward BFS from the first
+    open neighbour, backward BFS from each other open neighbour one
+    at a time, sharing the forward visited set across targets and
+    always expanding the smaller frontier. For a reachable target the
+    frontiers meet in the middle (radius halves); for an unreachable
+    target the smaller component empties first and we stop without
+    exploring the giant component. No RNG consumed.
+    """
+    c = (z * size + y) * size + x
+    nbrs = []
+    if x > 0 and (open_wo_c >> (c - 1)) & 1:
+        nbrs.append(c - 1)
+    if x < size - 1 and (open_wo_c >> (c + 1)) & 1:
+        nbrs.append(c + 1)
+    if y > 0 and (open_wo_c >> (c - size)) & 1:
+        nbrs.append(c - size)
+    if y < size - 1 and (open_wo_c >> (c + size)) & 1:
+        nbrs.append(c + size)
+    if z > 0 and (open_wo_c >> (c - size * size)) & 1:
+        nbrs.append(c - size * size)
+    if z < size - 1 and (open_wo_c >> (c + size * size)) & 1:
+        nbrs.append(c + size * size)
+    if not nbrs:
+        return None
+    if len(nbrs) == 1:
+        return True
+    not_x0, not_xmax, not_y0, not_ymax, not_z0, not_zmax = masks
+    sq = size * size
+
+    def expand(frontier, visited):
+        nxt = (((frontier << 1) & not_x0) | ((frontier >> 1) & not_xmax)
+               | ((frontier << size) & not_y0) | ((frontier >> size) & not_ymax)
+               | ((frontier << sq) & not_z0) | ((frontier >> sq) & not_zmax))
+        nxt &= open_wo_c
+        nxt &= ~visited
+        return nxt
+
+    fwd_visited = 1 << nbrs[0]
+    fwd_front = fwd_visited
+    for t in nbrs[1:]:
+        if (fwd_visited >> t) & 1:
+            continue
+        bwd_visited = 1 << t
+        bwd_front = bwd_visited
+        while True:
+            if fwd_visited & bwd_visited:
+                break  # frontiers met -> t reachable
+            if not fwd_front or not bwd_front:
+                return False  # a side exhausted with no meet -> unreachable
+            if fwd_front.bit_count() <= bwd_front.bit_count():
+                nxt = expand(fwd_front, fwd_visited)
+                fwd_visited |= nxt
+                fwd_front = nxt
+            else:
+                nxt = expand(bwd_front, bwd_visited)
+                bwd_visited |= nxt
+                bwd_front = nxt
+    return True
+
+# ---------------------------------------------------------------------------
+# R63: local maze generation.
+# _generate_maze_pure / ConsensusRng / SparseMaze / _wall_keeps_connected_*
+# are a VERBATIM port of the node generation (maze_fast.py), including
+# the bit-identical bidirectional wall-connectivity fast path. The miner
+# generates its maze locally from the seed the node sends, verifies the
+# result against the node-sent maze_root, and falls back to the node-sent
+# maze on any mismatch or failure. The node still generates for
+# verification (cached) exactly as today.
+# ---------------------------------------------------------------------------
+def _local_gen_dense(seed_hex, size, density_ppm, turb_ppm):
+    """Generate a maze locally. Returns (dense_maze, root_hex) or None."""
+    try:
+        _sp = _generate_maze_pure(seed_hex, size, density_ppm, turb_ppm)
+        return (sparse_to_dense(_sp), _local_maze_root(_sp))
+    except Exception:
+        return None
 
 def pubkey_to_address(pub_hex: str) -> str:
     pub_hex = pub_hex.removeprefix("0x")
@@ -1491,11 +2192,15 @@ def hybrid_move(maze, current, goal, ghost, size, agent, known_walls=None,
     if not valid_no_walls:
         valid_no_walls = valid
 
-    # goal's one step away, take it
+    # goal's one step away, take it — unless the goal is forbidden
+    # (R63: the max-maze-size cap forbids the goal so a
+    # capped miner never catches) and another valid move exists.
     for idx in valid_no_walls:
         dx, dy, dz = DIR_OFFSETS[idx]
         nxt = (current[0]+dx, current[1]+dy, current[2]+dz)
         if nxt == goal:
+            if nxt in forbidden_positions and len(valid_no_walls) > 1:
+                continue
             return idx, "goal_reach"
 
     # ghost is nearby, find a way out
@@ -2345,7 +3050,7 @@ def make_agent(model_format="json", threads=None):
 class PCMiner:
     def __init__(self, wallet, privkey, miner_id=None, node_url=None, core_suffix="",
                  mazepriv=None, mazepub=None, pqc_pub=None, pqc_priv=None, model_format="json",
-                 cpu_percent=None, proc_workers=None):
+                 cpu_percent=None, proc_workers=None, max_maze_size=0, local_gen=True):
         self.wallet = wallet
         self.privkey = privkey
         self.pubkey = pubkey_from_priv(privkey)
@@ -2354,6 +3059,11 @@ class PCMiner:
         self.mazepriv = mazepriv
         self.mazepub = mazepub
         self.maze_id = mazepub
+        # R63: user-set max maze size (a LOCAL miner choice,
+        # NOT a chain rule) and the local-generation toggle.
+        self.max_maze_size = int(max_maze_size or 0)
+        self.local_gen_enabled = bool(local_gen)
+        self._local_gen_stats = {"generated": 0, "matched": 0, "mismatch": 0, "failed": 0}
         if miner_id is None:
             # IDEA5-MAZE-KEY-BINDING-1: stable id derived from the maze key so
             # verifiers can recompute it from the attestation pubkey alone:
@@ -3542,6 +4252,25 @@ class PCMiner:
     def start_training(self):
         self._train_task = asyncio.get_event_loop().run_in_executor(self._train_executor, self._train_loop)
 
+    async def _send_drawing(self, drawing, size=None):
+        # R63: signal to the node that this miner is drawing
+        # (generating) its maze and its current maze is frozen. The node
+        # logs it. Lottery eligibility is NOT changed here
+        # (that would be a consensus-adjacent change — pending Xaver's
+        # decision; see the maze-scaling freeze rule).
+        try:
+            if not getattr(self, "ws", None):
+                return
+            await self.ws.send(json.dumps({
+                "type": "miner_drawing",
+                "miner_id": self.miner_id,
+                "maze_id": self.maze_id,
+                "size": int(size) if size is not None else int(self.size or 0),
+                "drawing": bool(drawing),
+            }))
+        except Exception:
+            pass
+
     async def navigate(self):
         if self.maze is None or self.current is None or self.goal is None:
             return
@@ -3623,6 +4352,11 @@ class PCMiner:
 
             known = self.local_walls
             forbidden_positions = set(self.sealed_cells) if self._seal_mode is None else set()
+            # R63: user-set max maze size (a LOCAL miner choice,
+            # NOT a chain rule). At/above the cap, treat the goal as forbidden
+            # so the planner never picks a catch move and the maze never grows.
+            if getattr(self, "max_maze_size", 0) and self.size >= self.max_maze_size and self.goal is not None:
+                forbidden_positions.add(tuple(self.goal))
             is_oscillating = False
 
             if len(self._pos_history) >= 4:
@@ -3763,6 +4497,12 @@ class PCMiner:
             # as a goal catch. self.ghost is refreshed on every
             # ack and is None at size <= 5.
             _is_ghost_catch_move = self.ghost is not None and tuple(next_pos) == tuple(self.ghost)
+            # R63: hard guard — never send a goal-catch move at
+            # or above the user-set max maze size (backstop for the planner).
+            if _is_catch_move and getattr(self, "max_maze_size", 0) and self.size >= self.max_maze_size:
+                log(f"[LOCAL-GEN] at max maze size {self.size} (cap {self.max_maze_size}) — skipping goal catch, staying on current maze", "info", "pog0")
+                await asyncio.sleep(1.0)
+                continue
 
             if not (0 <= next_pos[0] < self.size and 0 <= next_pos[1] < self.size and 0 <= next_pos[2] < self.size):
                 await self.request_state_sync()
@@ -3950,7 +4690,44 @@ class PCMiner:
 
                     if st.get("caught"):
                         caught = True
-                        if ack.get("maze"):
+                        # R63: the grown maze arrives in the catch ack.
+                        # Generate it locally from the seed, verify vs maze_root,
+                        # fall back to the node-sent maze on any mismatch/failure.
+                        if getattr(self, "local_gen_enabled", True) and ack.get("seed_hex"):
+                            await self._send_drawing(True, ack.get("size", self.size))
+                            try:
+                                _lg_t0 = time.time()
+                                _lg = await asyncio.get_event_loop().run_in_executor(
+                                    None, _local_gen_dense, ack["seed_hex"],
+                                    int(ack.get("size", self.size)),
+                                    int(ack.get("density_ppm", 500000)),
+                                    int(ack.get("turb_ppm", 0)))
+                                _lg_dt = time.time() - _lg_t0
+                                if _lg is not None:
+                                    _lg_maze, _lg_root = _lg
+                                    self._local_gen_stats["generated"] += 1
+                                    if ack.get("maze_root") and _lg_root == ack["maze_root"]:
+                                        self.maze = _lg_maze
+                                        self._local_gen_stats["matched"] += 1
+                                        log(f"[LOCAL-GEN] catch size={ack.get("size")} root MATCH {_lg_root[:12]}.. took {_lg_dt:.1f}s — using LOCAL maze", "info", "pog0")
+                                    else:
+                                        self._local_gen_stats["mismatch"] += 1
+                                        log(f"[LOCAL-GEN] catch size={ack.get("size")} root MISMATCH local={_lg_root[:12]}.. node={str(ack.get("maze_root"))[:12]}.. took {_lg_dt:.1f}s — using node-sent maze", "error", "pog0")
+                                        if ack.get("maze"):
+                                            self.maze = ack["maze"]
+                                else:
+                                    self._local_gen_stats["failed"] += 1
+                                    log("[LOCAL-GEN] catch local generation returned None — using node-sent maze", "warning", "pog0")
+                                    if ack.get("maze"):
+                                        self.maze = ack["maze"]
+                            except Exception as _lge:
+                                self._local_gen_stats["failed"] += 1
+                                log(f"[LOCAL-GEN] catch local generation failed ({_lge}) — using node-sent maze", "error", "pog0")
+                                if ack.get("maze"):
+                                    self.maze = ack["maze"]
+                            finally:
+                                await self._send_drawing(False, ack.get("size", self.size))
+                        elif ack.get("maze"):
                             self.maze = ack["maze"]
                         if ack.get("size") is not None:
                             self.size = safe_int(ack["size"], self.size)
@@ -4353,6 +5130,36 @@ class PCMiner:
                 self.movenonce = safe_int(data["movenonce"], self.movenonce)
             self.ghost = tuple(data["ghost"]) if data.get("ghost") and self.size > 5 else None
             self._maze_root = data.get("maze_root")
+            # R63: generate the maze locally from the seed the
+            # node sent, verify against the node-sent maze_root, fall back
+            # to the node-sent maze on any mismatch/failure.
+            if getattr(self, "local_gen_enabled", True) and data.get("seed_hex"):
+                await self._send_drawing(True, self.size)
+                try:
+                    _lg_t0 = time.time()
+                    _lg = await asyncio.get_event_loop().run_in_executor(
+                        None, _local_gen_dense, data["seed_hex"], self.size,
+                        int(data.get("density_ppm", 500000)),
+                        int(data.get("turb_ppm", 0)))
+                    _lg_dt = time.time() - _lg_t0
+                    if _lg is not None:
+                        _lg_maze, _lg_root = _lg
+                        self._local_gen_stats["generated"] += 1
+                        if _lg_root == self._maze_root:
+                            self.maze = _lg_maze
+                            self._local_gen_stats["matched"] += 1
+                            log(f"[LOCAL-GEN] maze_init size={self.size} root MATCH {_lg_root[:12]}.. took {_lg_dt:.1f}s — using LOCAL maze", "info", "pog0")
+                        else:
+                            self._local_gen_stats["mismatch"] += 1
+                            log(f"[LOCAL-GEN] maze_init size={self.size} root MISMATCH local={_lg_root[:12]}.. node={str(self._maze_root)[:12]}.. took {_lg_dt:.1f}s — using node-sent maze", "error", "pog0")
+                    else:
+                        self._local_gen_stats["failed"] += 1
+                        log("[LOCAL-GEN] maze_init local generation returned None — using node-sent maze", "warning", "pog0")
+                except Exception as _lge:
+                    self._local_gen_stats["failed"] += 1
+                    log(f"[LOCAL-GEN] maze_init local generation failed ({_lge}) — using node-sent maze", "error", "pog0")
+                finally:
+                    await self._send_drawing(False, self.size)
             if data.get("sealed_walls") and self.maze:
                 self._note_sealed(data["sealed_walls"])
             if data.get("opened_walls") and self.maze:
@@ -4388,6 +5195,37 @@ class PCMiner:
                 _root = state.get("mazeroot")
                 _new_maze = _maze_from_wire(state["maze"], state.get("size"))
                 _same = bool(_root and _root == self._maze_root and _old and len(_old) == len(_new_maze))
+                # R63: generate the grown maze locally from the
+                # seed the node sent, verify against the node-sent mazeroot,
+                # fall back to the node-sent maze on any mismatch/failure.
+                if getattr(self, "local_gen_enabled", True) and state.get("seed_hex"):
+                    await self._send_drawing(True, state.get("size", self.size))
+                    try:
+                        _lg_t0 = time.time()
+                        _lg = await asyncio.get_event_loop().run_in_executor(
+                            None, _local_gen_dense, state["seed_hex"],
+                            int(state.get("size", self.size)),
+                            int(state.get("walldensityppm", 500000)),
+                            int(state.get("turbulenceppm", 0)))
+                        _lg_dt = time.time() - _lg_t0
+                        if _lg is not None:
+                            _lg_maze, _lg_root = _lg
+                            self._local_gen_stats["generated"] += 1
+                            if _root and _lg_root == _root:
+                                _new_maze = _lg_maze
+                                self._local_gen_stats["matched"] += 1
+                                log(f"[LOCAL-GEN] maze_state size={state.get("size")} root MATCH {_lg_root[:12]}.. took {_lg_dt:.1f}s — using LOCAL maze", "info", "pog0")
+                            else:
+                                self._local_gen_stats["mismatch"] += 1
+                                log(f"[LOCAL-GEN] maze_state size={state.get("size")} root MISMATCH local={_lg_root[:12]}.. node={str(_root)[:12]}.. took {_lg_dt:.1f}s — using node-sent maze", "error", "pog0")
+                        else:
+                            self._local_gen_stats["failed"] += 1
+                            log("[LOCAL-GEN] maze_state local generation returned None — using node-sent maze", "warning", "pog0")
+                    except Exception as _lge:
+                        self._local_gen_stats["failed"] += 1
+                        log(f"[LOCAL-GEN] maze_state local generation failed ({_lge}) — using node-sent maze", "error", "pog0")
+                    finally:
+                        await self._send_drawing(False, state.get("size", self.size))
                 self.maze = _new_maze
                 self.size = state.get("size", self.size)
                 if _root:
@@ -4945,6 +5783,10 @@ async def main():
                         help="Target CPU usage out of 100%% (1-100; overrides prompt/settings)")
     parser.add_argument("--procs", type=int, default=None,
                         help="Worker processes for PoW/deep planning (default: auto = cores-1; 0 = threads only)")
+    parser.add_argument("--max-maze-size", type=int, default=0,
+                        help="R63: cap this miner's maze size. At/above the cap the miner will not catch (no growth) and keeps mining its current maze. 0 = no cap. Local choice, NOT a chain rule.")
+    parser.add_argument("--no-local-gen", action="store_true",
+                        help="R63: disable local maze generation (use the node-sent maze only).")
     args = parser.parse_args()
 
     settings = load_settings()
@@ -5115,7 +5957,7 @@ async def main():
                     node_url=args.node or settings.get("node_url") or None,
                     core_suffix=core_suffix, mazepriv=mp, mazepub=mz,
                     pqc_pub=pqc_pub, pqc_priv=pqc_priv, model_format=model_format,
-                    cpu_percent=cpu_percent, proc_workers=args.procs)
+                    cpu_percent=cpu_percent, proc_workers=args.procs, max_maze_size=args.max_maze_size, local_gen=(not args.no_local_gen))
     miner._maze_keys = maze_keys
     print(BANNER)
     try:

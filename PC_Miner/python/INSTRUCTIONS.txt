@@ -24,3 +24,26 @@ key would not be plainly stored in that file for security reasons and so it has 
 
 NOTE: be sure to save the show_key.py in the same folder as where the miner settings file is saved.
 
+---—----------------
+
+HOW TO USE THE --node FLAG:
+
+by default the miner finds a node by itself through the registry. if u want to
+mine on one specific node instead, use the --node flag with that node's
+WebSocket address, like this:
+
+"python PC_Miner.py --node ws://127.0.0.1:8080/ws"
+
+that pins the miner to that one node only and it skips the registry. this is
+the only way to skip the registry. for a node behind a Cloudflare Tunnel use
+its wss link instead, like this:
+
+"python PC_Miner.py --node wss://your-tunnel-link.trycloudflare.com/ws"
+
+the choice is saved in miner_settings.json (as node_url) so u only need to
+pass it once, it stays until u pass a different --node. to go back to
+registry discovery, delete the node_url entry from miner_settings.json.
+
+u can use --node together with the other flags, for example:
+
+"python PC_Miner.py --node ws://127.0.0.1:8080/ws --cpu 30"
