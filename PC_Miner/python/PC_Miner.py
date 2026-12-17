@@ -9,7 +9,6 @@ try:
 except Exception:
     pass
 import sys, os, re, time, json, base64, hashlib, secrets, random, asyncio, argparse, socket, heapq
-import urllib.request
 from datetime import datetime
 from collections import deque
 from typing import Any, List, Optional, Tuple
@@ -307,12 +306,10 @@ DEFAULT_SETTINGS = {
     "pqc_priv": "",
     "model_format": "json",
     "node_url": "",
-    "registry_url": "https://munex-registry.animax-plorer22.workers.dev/nodes",
-    "dns_seeds": ["munexseed1.duckdns.org"],
     "bootstrap_nodes": [
-        "ws://munexseed1.duckdns.org:8080/ws",
+        "ws://62.83.173.198:8080/ws",
     ],
-    "fallback_node": "ws://munexseed1.duckdns.org:8080/ws",
+    "fallback_node": "ws://62.83.173.198:8080/ws",
     "ws_path": "/ws",
     "ws_port": 8080,
     "move_timeout": 15.0,
@@ -328,18 +325,11 @@ DEFAULT_SETTINGS = {
     "cpu_percent": 50,
 }
 
-DNS_SEEDS = ["munexseed1.duckdns.org"]
-REGISTRY_URL_DEFAULT = "https://munex-registry.animax-plorer22.workers.dev/nodes"
-FALLBACK_NODE = "ws://munexseed1.duckdns.org:8080/ws"
-
-# TUNNEL-PARITY-1: registry-first discovery cache. A reconnect ALWAYS
-# consults the registry first: the fetched list is reused for at most
-# REGISTRY_CACHE_TTL seconds, then re-fetched; a re-fetch is forced when
-# the candidate list is exhausted. The DNS seed is never consulted first.
-REGISTRY_CACHE_TTL = 60.0
-# Last registry fetch: {"url", "fetched_at", "urls"}. Empty "urls" means
-# the last fetch failed or the registry listed no nodes.
-_REGISTRY_CACHE = {"url": None, "fetched_at": 0.0, "urls": []}
+# Seed fallback: every miner connects here by default. Users can type
+# another node IP/host at the startup prompt, pass --node, or edit
+# node_list.py (same folder as this file) to add fallback nodes.
+SEED_NODE_IP = "62.83.173.198"
+FALLBACK_NODE = "ws://62.83.173.198:8080/ws"
 WS_PATH = "/ws"
 WS_DEFAULT_PORT = 8080
 
@@ -1365,131 +1355,69 @@ def choose_maze_key(maze_keys):
         return maze_keys[0]["priv"], maze_keys[0]["pub"]
     return new_maze_key(maze_keys)
 
-def resolve_dns(domain, port=WS_DEFAULT_PORT):
-    urls = []
+def _node_list_paths():
+    paths = []
     try:
-        ips = socket.gethostbyname_ex(domain)[2]
-        for ip in ips:
-            urls.append(f"ws://{ip}:{port}{WS_PATH}")
+        paths.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "node_list.py"))
     except Exception:
         pass
-    return urls
-
-def fetch_registry_nodes(url):
-    """Fetch the registry's node list. Returns (urls, error): urls is the
-    list of ws_url values (wss:// tunnel URLs included, on equal footing
-    with ws:// IP URLs); error is None on success, else a short reason.
-    A failure returns ([], reason) -- the caller logs it and falls back to
-    the cached list / last-resort seed, never silently."""
-    urls = []
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "munex-miner/1.0", "Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=5) as res:
-            if res.status != 200:
-                return urls, f"HTTP {res.status}"
-            data = json.loads(res.read().decode("utf-8", "replace"))
-        for n in (data.get("nodes") or []):
-            if isinstance(n, dict) and n.get("ws_url"):
-                urls.append(str(n["ws_url"]))
-    except Exception as e:
-        return urls, f"{type(e).__name__}: {e}"
-    return urls, None
+    paths.append(os.path.join(os.getcwd(), "node_list.py"))
+    out = []
+    for p in paths:
+        if p not in out:
+            out.append(p)
+    return out
 
 
-def _fetch_registry_cached(url, force_refresh=False):
-    """Registry fetch with a TTL cache (TUNNEL-PARITY-1). Returns
-    (urls, error, from_cache): urls is the node list to use, error is the
-    fetch error or None, from_cache says the list came from the cache.
-    A fresh fetch is forced when force_refresh is set or the cached entry
-    is stale (> REGISTRY_CACHE_TTL) or for another URL. A failed fresh
-    fetch reuses the previous cached list (stale) when one exists, so a
-    blip in the registry does not drop the miner to the seed; with no
-    cached list the caller falls back to cached peers / last-resort seed."""
-    global _REGISTRY_CACHE
-    now = time.time()
-    if (not force_refresh and _REGISTRY_CACHE.get("url") == url
-            and now - _REGISTRY_CACHE.get("fetched_at", 0.0) < REGISTRY_CACHE_TTL):
-        return list(_REGISTRY_CACHE["urls"]), None, True
-    urls, err = fetch_registry_nodes(url)
-    if err is None:
-        _REGISTRY_CACHE = {"url": url, "fetched_at": now, "urls": list(urls)}
-        return list(urls), None, False
-    if _REGISTRY_CACHE.get("urls") and _REGISTRY_CACHE.get("url") == url:
-        return list(_REGISTRY_CACHE["urls"]), err, True
-    _REGISTRY_CACHE = {"url": url, "fetched_at": now, "urls": []}
-    return [], err, False
+def load_fallback_nodes():
+    """Fallback node URLs from node_list.py beside this miner.
+
+    node_list.py holds FALLBACK_NODES = ["62.83.173.198", ...] -- bare
+    IPs/hosts, host:port, or ws:// / wss:// URLs, tried in list order.
+    A missing or broken node_list.py never stops the miner: it falls
+    back to the built-in seed node."""
+    for path in _node_list_paths():
+        if not os.path.isfile(path):
+            continue
+        try:
+            import importlib.util
+            spec = importlib.util.spec_from_file_location("munex_node_list", path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            entries = getattr(mod, "FALLBACK_NODES", None)
+            if not isinstance(entries, (list, tuple)):
+                raise ValueError("FALLBACK_NODES is not a list")
+            urls = []
+            for entry in entries:
+                kind, value = _normalize_node_input(str(entry))
+                if kind == "url" and value not in urls:
+                    urls.append(value)
+                elif kind != "url":
+                    log(f"node_list.py: skipping invalid entry {entry!r}", "warning", "net0")
+            if urls:
+                return urls
+            log("node_list.py: no usable entries, using built-in seed node", "warning", "net0")
+            return [FALLBACK_NODE]
+        except Exception as e:
+            log(f"node_list.py: could not load ({type(e).__name__}: {e}), using built-in seed node", "warning", "net0")
+            return [FALLBACK_NODE]
+    return [FALLBACK_NODE]
 
 
 async def discover_nodes(settings: dict, force_refresh: bool = False) -> list:
-    """Return a list of candidate WS URLs to try, ordered:
-       1. the user-pinned node_url (if any) -- the ONLY path that may skip
-          the registry, by explicit user choice (--node / node_url).
-       2. the Munex registry (nodes list; the primary source) -- fetched
-          FIRST on every call (fresh fetch when the TTL cache is stale,
-          cached list otherwise); the fetch is logged with its URL and
-          node counts (IP ws:// vs tunnel wss://) before anything else.
-       3. cached peers from miner_peers.json (freshest first, dead ones skipped)
-       4. hardcoded bootstrap_nodes / DNS seeds -- LAST RESORT ONLY, and
-          only when the registry gave NOTHING usable this round (fetch
-          failed or empty list). When the registry lists nodes, the DNS
-          seed hostnames are not even resolved.
-    Tunnel (wss://) and IP (ws://) registry entries are tried on equal
-    footing: same list, same shuffle, same retry/backoff in run().
-    The pinned head stays at position 0; the rest are shuffled so repeated
-    attempts don't hammer the same dead URL forever."""
+    """Candidate WS URLs, in order:
+       1. the user-pinned node_url (typed at the prompt / --node), if any
+       2. fallback nodes from node_list.py beside the miner, in list
+          order (first reachable is used); built-in seed 62.83.173.198
+          when node_list.py is missing or broken.
+    No automatic node discovery: users connect to nodes manually."""
     candidates, seen = [], set()
     def add(u):
         if u and u not in seen:
             seen.add(u); candidates.append(u)
-
-    add(settings.get("node_url"))
-
-    _reg_url = settings.get("registry_url", REGISTRY_URL_DEFAULT)
-    _reg_urls, _reg_err, _reg_cached = _fetch_registry_cached(_reg_url, force_refresh=force_refresh)
-    _n_ip = sum(1 for u in _reg_urls if u.startswith("ws://"))
-    _n_tun = sum(1 for u in _reg_urls if u.startswith("wss://"))
-    if _reg_err is None:
-        log(f"Registry fetch: {_reg_url} -> {len(_reg_urls)} nodes "
-            f"({_n_ip} IP ws://, {_n_tun} tunnel wss://)"
-            f"{' (cached)' if _reg_cached else ''}", "info", "net0")
-    else:
-        log(f"Registry fetch FAILED: {_reg_url} ({_reg_err})"
-            f"{' -- reusing cached list' if _reg_cached else ' -- no cached list'}", "warning", "net0")
-        if _reg_cached:
-            log(f"Registry fetch: {_reg_url} -> {len(_reg_urls)} nodes "
-                f"({_n_ip} IP ws://, {_n_tun} tunnel wss://) (stale cache)", "info", "net0")
-    for u in _reg_urls:
+    add((settings.get("node_url") or "").strip() or None)
+    for u in load_fallback_nodes():
         add(u)
-
-    for url, meta in sorted(_load_miner_peers().items(),
-                            key=lambda kv: kv[1].get("last_seen", 0), reverse=True):
-        if int(meta.get("failures", 0)) >= PEER_FAILURE_LIMIT:
-            continue
-        add(url)
-
-    if len(candidates) > 1:
-        head, tail = candidates[:1], candidates[1:]
-        random.shuffle(tail)
-        candidates = head + tail
-
-    # True last resort, ONLY when the registry gave nothing usable this
-    # round (fetch failed or empty list). When the registry lists nodes,
-    # the seed hostnames are not resolved at all -- no path reaches the
-    # DNS seed without trying the registry first.
-    if not _reg_urls:
-        log("Registry gave no nodes -- adding last-resort seed entries", "warning", "net0")
-        for u in (settings.get("bootstrap_nodes") or []):
-            add(u)
-        if not candidates:
-            add(settings.get("fallback_node", FALLBACK_NODE))
-        for seed in settings.get("dns_seeds", DNS_SEEDS):
-            host = seed.split("://")[-1].split(":")[0].split("/")[0]
-            _resolved = resolve_dns(host, int(settings.get("ws_port", WS_DEFAULT_PORT)))
-            log(f"DNS seed resolution: {host} -> {_resolved}", "info", "net0")
-            for u in _resolved:
-                add(u)
-    else:
-        log(f"Registry gave {len(_reg_urls)} nodes -- DNS seeds NOT resolved this round (registry-first)", "info", "net0")
     return candidates
 
 
@@ -3093,11 +3021,11 @@ class PCMiner:
         self._ever_registered = False
         self.node_url = node_url
         self._node_candidates = deque()
-        # TUNNEL-PARITY-1: reconnect bookkeeping. _session_dropped is set
-        # when a live session's socket drops, so the next loop iteration
-        # re-consults the registry (TTL cache) before reconnecting.
-        # _discovery_force_refresh is set when the candidate list is
-        # exhausted, so the next discovery bypasses the TTL cache.
+        # Reconnect bookkeeping. _session_dropped is set when a live
+        # session's socket drops, so the next loop iteration refreshes
+        # the candidate list (saved node + node_list.py) before
+        # reconnecting. _discovery_force_refresh is set when the
+        # candidate list is exhausted.
         self._session_dropped = False
         self._discovery_force_refresh = False
         self.ws = None
@@ -5629,10 +5557,10 @@ class PCMiner:
                     await asyncio.sleep(self._reconnect_delay())
                     continue
 
-            # TUNNEL-PARITY-1: a dropped live session re-consults the
-            # registry before reconnecting (TTL cache: fresh fetch when
-            # stale). The node just dropped stays first (same-node resume);
-            # the refreshed deque holds the other candidates.
+            # A dropped live session refreshes the candidate list
+            # (saved node + node_list.py) before reconnecting. The node
+            # just dropped stays first (same-node resume); the refreshed
+            # deque holds the other candidates.
             if self.node_url and getattr(self, "_session_dropped", False):
                 self._session_dropped = False
                 _fresh = await discover_nodes(load_settings())
@@ -5660,9 +5588,9 @@ class PCMiner:
                 self.reconn_attempts += 1
                 if self.reconn_attempts > MAX_RECONNECT:
                     log(f"Giving up on {self.node_url}, trying next...", "warning", "net0")
-                    # TUNNEL-PARITY-1: re-consult the registry before
-                    # moving on (TTL cache), and do not re-queue the node
-                    # that just failed MAX_RECONNECT times.
+                    # Refresh candidates before moving on, and do not
+                    # re-queue the node that just failed MAX_RECONNECT
+                    # times.
                     _failed_url = self.node_url
                     _fresh = await discover_nodes(load_settings())
                     _fresh = [u for u in _fresh if u != _failed_url]
@@ -5720,10 +5648,10 @@ class PCMiner:
                 # rejected as "already connected" from another device
                 # - the old socket is this miner's own abandoned one.
                 await self.disconnect()
-                # TUNNEL-PARITY-1: a node that accepts TCP but never
-                # registers used to pin the miner forever (no attempt
-                # counting here). Count it like a connect failure and,
-                # past MAX_RECONNECT, re-consult the registry and move on.
+                # A node that accepts TCP but never registers used to
+                # pin the miner forever (no attempt counting here).
+                # Count it like a connect failure and, past
+                # MAX_RECONNECT, refresh candidates and move on.
                 _record_peer_fail(self.node_url)
                 self.reconn_attempts += 1
                 if self.reconn_attempts > MAX_RECONNECT:
@@ -5776,7 +5704,7 @@ def _normalize_node_input(raw):
     """Normalize a typed node answer for the startup prompt.
 
     Returns (kind, value): kind is "keep" (blank), "auto" (clear the
-    saved node, back to registry/seed discovery), "url" (value is the
+    saved node, back to the node_list.py fallback), "url" (value is the
     ws/wss URL to save), or "invalid" (value is a plain error message).
     Accepts a bare IP/host (ws://<host>:8080/ws), host:port
     (ws://<host>:<port>/ws), or a full ws:// / wss:// URL (a missing
@@ -5868,9 +5796,10 @@ def _save_node_url(settings, url):
 def _prompt_node_url(settings):
     """Ask which node to use, interactive terminals only.
 
-    Blank keeps the current saved node (or auto discovery when none is
-    saved). A typed IP/host/URL is saved as node_url. Typing "auto"
-    clears the saved node and returns to registry/seed discovery.
+    Blank keeps the current saved node (or the node_list.py fallback
+    when none is saved). A typed IP/host/URL is saved as node_url.
+    Typing "auto" clears the saved node and returns to the
+    node_list.py fallback (seed node by default).
     Non-TTY stdin (pipes, automation) never prompts and never stalls."""
     try:
         if not sys.stdin.isatty():
@@ -5878,12 +5807,12 @@ def _prompt_node_url(settings):
     except Exception:
         return
     current = (settings.get("node_url") or "").strip()
-    shown = current if current else "auto (registry/seed discovery)"
+    shown = current if current else "auto (node_list.py fallback, seed 62.83.173.198 first)"
     print(f"\n{_c(CYN, 'Which node should this miner use?')}{RST}")
     print(f"  Current: {_c(CYN, shown)}{RST}")
     print("  Press Enter to keep it, type a node IP/host/URL to change it")
     print("  (example: 216.82.17.91  or  ws://216.82.17.91:8080/ws  or a wss:// tunnel link),")
-    print("  or type auto to clear the saved node and use registry/seed discovery.")
+    print("  or type auto to clear the saved node and use the node_list.py fallback.")
     while True:
         try:
             ans = input(f"{_c(CYN, 'Node IP/host/URL [Enter = keep current]: ')}{RST}")
@@ -5896,7 +5825,7 @@ def _prompt_node_url(settings):
             return
         if kind == "auto":
             _save_node_url(settings, "")
-            print(f"  Saved node cleared. Using {_c(CYN, 'auto (registry/seed discovery)')}{RST}")
+            print(f"  Saved node cleared. Using {_c(CYN, 'auto (node_list.py fallback)')}{RST}")
             return
         if kind == "url":
             _save_node_url(settings, value)
@@ -5907,8 +5836,7 @@ def _prompt_node_url(settings):
 
 async def main():
     parser = argparse.ArgumentParser(description="PC Miner — Official MCX PoG Miner")
-    parser.add_argument("--node", help="WebSocket URL (overrides discovery and skips the node prompt; saved as node_url)")
-    parser.add_argument("--registry-url", help="Registry URL (overrides discovery)")
+    parser.add_argument("--node", help="WebSocket URL (pins one node and skips the node prompt; saved as node_url)")
     parser.add_argument("--wallet", help="Wallet address")
     parser.add_argument("--privkey", help="Private key hex")
     parser.add_argument("--miner-id", help="Custom base miner ID")
@@ -5923,13 +5851,6 @@ async def main():
     args = parser.parse_args()
 
     settings = load_settings()
-    if args.registry_url:
-        settings["registry_url"] = args.registry_url
-        # TUNNEL-PARITY-1: persist the override at once. run() re-reads
-        # settings from disk on every discovery, so without this save a
-        # --registry-url given without --cpu (or any other settings save)
-        # was silently dropped and the default registry was used instead.
-        save_settings(settings)
     first_run = not settings.get("wallet")
 
     # CPU-TARGET-1: resolve target precedence CLI > prompt > settings > 50.

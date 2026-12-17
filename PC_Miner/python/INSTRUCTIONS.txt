@@ -34,8 +34,8 @@ which node to use before it connects:
 "Node IP/host/URL [Enter = keep current]:"
 
 it shows the current choice first. that is either a node u saved before,
-or "auto (registry/seed discovery)", which means the miner finds a node
-by itself through the registry.
+or "auto (node_list.py fallback, seed 62.83.173.198 first)", which means
+the miner connects to the seed node by default.
 
 - press Enter to keep the current choice. most of the time this is all
   u need to do.
@@ -48,8 +48,8 @@ by itself through the registry.
   tunnel link for a node behind a Cloudflare Tunnel. if u type
   something that is not a valid node, it asks again, and pressing Enter
   there keeps the current choice.
-- type auto to clear the saved node and go back to registry/seed
-  discovery.
+- type auto to clear the saved node and go back to the node_list.py
+  fallback (the seed node 62.83.173.198 by default).
 
 whatever u pick is saved in miner_settings.json (as node_url), so next
 time it is already the current choice and u just press Enter.
@@ -64,17 +64,34 @@ address, like this:
 
 "python PC_Miner.py --node ws://127.0.0.1:8080/ws"
 
-that pins the miner to that one node only and it skips the registry and
-the startup prompt. for a node behind a Cloudflare Tunnel use its wss
+that pins the miner to that one node only and it skips the startup
+prompt. for a node behind a Cloudflare Tunnel use its wss
 link instead, like this:
 
 "python PC_Miner.py --node wss://your-tunnel-link.trycloudflare.com/ws"
 
 the choice is saved in miner_settings.json (as node_url) so u only need
-to pass it once, it stays until u change it. to go back to registry
-discovery, run the miner without --node and type auto at the node
+to pass it once, it stays until u change it. to go back to the seed
+fallback, run the miner without --node and type auto at the node
 prompt (or delete the node_url entry from miner_settings.json).
 
 u can use --node together with the other flags, for example:
 
 "python PC_Miner.py --node ws://127.0.0.1:8080/ws --cpu 30"
+
+--------------------
+
+THE node_list.py FILE (FALLBACK NODES):
+
+keep node_list.py in the same folder as PC_Miner.py. it holds the list
+of fallback nodes, seed first:
+
+FALLBACK_NODES = [
+    "62.83.173.198",
+]
+
+the miner tries them in order and uses the first one it can reach. u
+can add other node IPs/hosts to the list by hand, for example a
+friend's node. bare IPs, host:port, and full ws:// or wss:// addresses
+all work. if node_list.py is missing or broken, the miner still works
+and uses the built-in seed node 62.83.173.198.
