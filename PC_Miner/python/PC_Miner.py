@@ -5772,9 +5772,142 @@ class PCMiner:
             pass
         await self.disconnect()
 
+def _normalize_node_input(raw):
+    """Normalize a typed node answer for the startup prompt.
+
+    Returns (kind, value): kind is "keep" (blank), "auto" (clear the
+    saved node, back to registry/seed discovery), "url" (value is the
+    ws/wss URL to save), or "invalid" (value is a plain error message).
+    Accepts a bare IP/host (ws://<host>:8080/ws), host:port
+    (ws://<host>:<port>/ws), or a full ws:// / wss:// URL (a missing
+    path becomes /ws)."""
+    s = (raw or "").strip()
+    if not s:
+        return "keep", None
+    if s.lower() == "auto":
+        return "auto", None
+    if any(ch.isspace() for ch in s):
+        return "invalid", "no spaces allowed"
+    if "://" in s:
+        scheme, rest = s.split("://", 1)
+        scheme = scheme.lower()
+        if scheme not in ("ws", "wss"):
+            return "invalid", "only ws:// or wss:// URLs, or a bare IP/host"
+        if not rest or "@" in rest or "?" in rest or "#" in rest:
+            return "invalid", "that does not look like a node URL"
+        authority, _, path = rest.partition("/")
+        host, port, err = _split_host_port(authority, required_port=False)
+        if err:
+            return "invalid", err
+        if scheme == "wss" and port is None:
+            authority_out = _fmt_host(host)
+        else:
+            authority_out = "%s:%d" % (_fmt_host(host), port or WS_DEFAULT_PORT)
+        path = "/" + path if path else WS_PATH
+        return "url", "%s://%s%s" % (scheme, authority_out, path)
+    if "/" in s:
+        return "invalid", "for a tunnel link paste the full wss:// URL"
+    host, port, err = _split_host_port(s, required_port=False)
+    if err:
+        return "invalid", err
+    return "url", "ws://%s:%d%s" % (_fmt_host(host), port or WS_DEFAULT_PORT, WS_PATH)
+
+
+def _fmt_host(host):
+    return "[%s]" % host if ":" in host else host
+
+
+def _split_host_port(authority, required_port=False):
+    """Split host[:port] (IPv6 in [brackets]). Returns (host, port, err)."""
+    authority = authority.strip()
+    if not authority:
+        return None, None, "missing host/IP"
+    host, port = authority, None
+    if authority.startswith("["):
+        end = authority.find("]")
+        if end < 0:
+            return None, None, "missing ] after IPv6 address"
+        host = authority[1:end]
+        tail = authority[end + 1:]
+        if tail:
+            if not tail.startswith(":") or not tail[1:].isdigit():
+                return None, None, "port must be a number"
+            port = int(tail[1:])
+        if not re.fullmatch(r"[0-9a-fA-F:]+", host) or ":" not in host:
+            return None, None, "that IPv6 address does not look right"
+    elif authority.count(":") == 1:
+        host, _, port_s = authority.partition(":")
+        if not port_s.isdigit():
+            return None, None, "port must be a number"
+        port = int(port_s)
+    elif authority.count(":") > 1:
+        return None, None, "put IPv6 addresses in [brackets]"
+    if port is not None and not (1 <= port <= 65535):
+        return None, None, "port must be between 1 and 65535"
+    if not host:
+        return None, None, "missing host/IP"
+    if ":" not in host:
+        if re.fullmatch(r"[0-9.]+", host):
+            parts = host.split(".")
+            if len(parts) != 4 or any(not p.isdigit() or int(p) > 255 for p in parts):
+                return None, None, "that IP address does not look right"
+        elif not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?"
+                              r"(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*", host):
+            return None, None, "that host name does not look right"
+    return host, port, None
+
+
+def _save_node_url(settings, url):
+    """Persist node_url exactly like the --node flag path does."""
+    settings["node_url"] = url
+    if not isinstance(settings.get("privkey"), dict):
+        settings.pop("privkey", None)
+    save_settings(settings)
+
+
+def _prompt_node_url(settings):
+    """Ask which node to use, interactive terminals only.
+
+    Blank keeps the current saved node (or auto discovery when none is
+    saved). A typed IP/host/URL is saved as node_url. Typing "auto"
+    clears the saved node and returns to registry/seed discovery.
+    Non-TTY stdin (pipes, automation) never prompts and never stalls."""
+    try:
+        if not sys.stdin.isatty():
+            return
+    except Exception:
+        return
+    current = (settings.get("node_url") or "").strip()
+    shown = current if current else "auto (registry/seed discovery)"
+    print(f"\n{_c(CYN, 'Which node should this miner use?')}{RST}")
+    print(f"  Current: {_c(CYN, shown)}{RST}")
+    print("  Press Enter to keep it, type a node IP/host/URL to change it")
+    print("  (example: 216.82.17.91  or  ws://216.82.17.91:8080/ws  or a wss:// tunnel link),")
+    print("  or type auto to clear the saved node and use registry/seed discovery.")
+    while True:
+        try:
+            ans = input(f"{_c(CYN, 'Node IP/host/URL [Enter = keep current]: ')}{RST}")
+        except (EOFError, KeyboardInterrupt):
+            print(f"  Keeping current node: {_c(CYN, shown)}{RST}")
+            return
+        kind, value = _normalize_node_input(ans)
+        if kind == "keep":
+            print(f"  Keeping current node: {_c(CYN, shown)}{RST}")
+            return
+        if kind == "auto":
+            _save_node_url(settings, "")
+            print(f"  Saved node cleared. Using {_c(CYN, 'auto (registry/seed discovery)')}{RST}")
+            return
+        if kind == "url":
+            _save_node_url(settings, value)
+            print(f"  Using node: {_c(CYN, value)}{RST} (saved for next time)")
+            return
+        print(f"{_c(RED, '  Not a valid node: ' + value + '.')}{RST} "
+              f"Try an IP like 216.82.17.91, a ws:// or wss:// URL, auto, or Enter to keep current.")
+
 async def main():
     parser = argparse.ArgumentParser(description="PC Miner — Official MCX PoG Miner")
-    parser.add_argument("--node", help="WebSocket URL (overrides discovery)")
+    parser.add_argument("--node", help="WebSocket URL (overrides discovery and skips the node prompt; saved as node_url)")
     parser.add_argument("--registry-url", help="Registry URL (overrides discovery)")
     parser.add_argument("--wallet", help="Wallet address")
     parser.add_argument("--privkey", help="Private key hex")
@@ -5948,10 +6081,12 @@ async def main():
     core_suffix = settings.get("core_suffix", "genius")
 
     if args.node:
-        settings["node_url"] = args.node
-        if not isinstance(settings.get("privkey"), dict):
-            settings.pop("privkey", None)
-        save_settings(settings)
+        # Existing behaviour exactly: value saved as given, no prompt.
+        _save_node_url(settings, args.node)
+    else:
+        # No --node flag: ask which node to use (interactive only;
+        # blank keeps saved/auto, auto clears the saved node).
+        _prompt_node_url(settings)
 
     miner = PCMiner(args.wallet, args.privkey, miner_id=args.miner_id,
                     node_url=args.node or settings.get("node_url") or None,
