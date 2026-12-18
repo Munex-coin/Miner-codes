@@ -1,3 +1,10 @@
+// ======= esp.ino — self-drawing maze build =======
+// Self-drawing mazes (like PC/web miner): on maze_init / maze_state /
+// catch ack the miner sends miner_drawing, generates the maze locally
+// from the node-sent seed_hex (exact node generation port below),
+// verifies keccak root vs node maze_root, and mines on the local maze.
+// Mismatch/failure falls back to the node-sent maze (dense array or
+// sparse {"open":[...]} wire, both stream-parsed). MAX_MAZE_DIM=24.
 // ======= FIXED BUILD — esp_nolib_fixed.ino =======
 // Base: esp_nolib.ino sha256 8d28487052b3c2ed342d3f0cfa96c8a54f9b6c8277724674bf159ea58a6c28ae
 // Fixes (2026-11-26, miner-side only; maze algorithm, signing, move-auth
@@ -9,9 +16,8 @@
 //     JSON / 4 KiB cells instead of a ~638 KiB arena. Oversize mazes
 //     (dim > MAX_MAZE_DIM) still redact so the size field reaches the
 //     oversize wait path.
-//  2. Registry: wss:// (tunnel) entries are skipped (no TLS WS client);
-//     re-pick walks the usable registry entries, then MCX_NODE_HOST —
-//     never a once-only dead-end (fetchRegistryNodeIdx, wsWatchdog repick).
+//  2. Node choice: MCX_NODE_HOST only (seed IP by default, manual
+//     IP/host in config). No automatic node discovery.
 //  3. NTP no longer gates registration: on WS connect the miner registers
 //     anyway; a wrong clock is rejected by the node (registration_failed).
 //  4. Maze-state timeout 10 s -> 120 s (node cold generation up to 120 s);
@@ -46,15 +52,12 @@
 // Node: the Munex node this miner connects to (host + port). Default is
 // Xaver's seed. If your node runs on your own PC, put its LAN IP here,
 // e.g. "192.168.1.10", port 8080.
-#define MCX_NODE_HOST          "munexseed.duckdns.org"
+#define MCX_NODE_HOST          "62.83.173.198"
 #define MCX_NODE_PORT          8080
 
-// Registry: the Munex registry lists live node IPs. The miner asks
-// it first and falls back to MCX_NODE_HOST when it is down or
-// unreachable. Set to 0 to skip the registry and always use
-// MCX_NODE_HOST.
-#define MCX_REGISTRY_ENABLED   1
-#define MCX_REGISTRY_URL       "https://munex-registry.animax-plorer22.workers.dev/nodes"
+// No automatic node discovery: the miner connects to MCX_NODE_HOST
+// above (seed node by default). To use another node, change
+// MCX_NODE_HOST / MCX_NODE_PORT to that node's IP/host and port.
 
 // Wallet: the wallet address is DERIVED from the private key — you do NOT
 // type an address here. Two options:
@@ -83,7 +86,6 @@
 #define WIFI_MAX_BACKOFF_MS           60000
 #define WS_RECONNECT_MIN_MS           3000
 #define WS_RECONNECT_MAX_MS           60000
-#define WS_REPICK_AFTER_MS              60000  // never-connected pick -> try next node
 #define WS_SILENCE_TIMEOUT_MS         120000
 #define REGISTER_TIMEOUT_MS           35000
 #define MOVE_ACK_TIMEOUT_MS           12000
@@ -169,8 +171,6 @@ class WebSocketsClient;
 #include <stdlib.h>
 #include <Preferences.h>
 #include <WiFi.h>
-#include <WiFiClientSecure.h>
-#include <HTTPClient.h>
 // No third-party libraries: WebSockets, JSON and secp256k1 are implemented
 // in this file (see the shims below) on top of the ESP32 Arduino core and
 // ESP-IDF (WiFiClient, mbedTLS). Nothing to download.
@@ -1793,6 +1793,280 @@ static void keccak256(const uint8_t* in, size_t n, uint8_t out[32]) {
     out[i] = (uint8_t)((st[i >> 3] >> (8 * (i & 7))) & 0xFF);
 }
 
+// ── Self-drawing maze generation (local gen) ─────────────────────────────
+// Exact port of node/PC _generate_maze_pure: same seed/size/density =>
+// same maze bytes and same maze_root (keccak256 of flat z,y,x wall bytes).
+// ConsensusRng: keccak256("MCXPOGRNGV1" || seed || counter_be64) stream,
+// randbelow with 256-bit rejection sampling, identical stream consumption:
+// BSP carve, Fisher-Yates shuffle of open cells, density walls, corridor
+// pass. Wall acceptance is the exact articulation predicate the node
+// evaluates (walling keeps open graph connected iff the candidate's open
+// neighbours stay connected without it); it consumes no RNG.
+// Memory: 1 byte/cell maze + 1 byte/cell visited + 2 bytes/cell queue +
+// 2 bytes/cell open list. Dim 24: 13.5 + 13.5 + 27 + 27 = ~81 KiB peak
+// scratch, freed after generation (maze buffer kept by caller).
+struct McxConsensusRng {
+  uint8_t seed[64];
+  size_t seedLen;
+  uint64_t counter;
+};
+static uint32_t mcxRandbelow(McxConsensusRng* r, uint32_t upper) {
+  // limit = 2^256 - (2^256 % upper); reject value >= limit.
+  uint32_t rem = 1 % upper;
+  for (int i = 0; i < 256; i++) rem = (uint32_t)(((uint64_t)rem * 2) % upper);
+  for (;;) {
+    uint8_t in[11 + 64 + 8];
+    memcpy(in, "MCXPOGRNGV1", 11);
+    memcpy(in + 11, r->seed, r->seedLen);
+    uint64_t c = r->counter++;
+    for (int i = 0; i < 8; i++) in[11 + r->seedLen + i] = (uint8_t)(c >> (56 - 8 * i));
+    uint8_t v[32];
+    keccak256(in, 11 + r->seedLen + 8, v);
+    if (rem != 0) {
+      // limit bytes = 2^256 - rem (big-endian); reject v >= limit.
+      uint8_t lim[32];
+      memset(lim, 0xFF, 32);
+      uint32_t borrow = rem - 1;
+      for (int i = 31; i >= 0 && borrow; i--) {
+        uint32_t sub = borrow & 0xFF;
+        borrow >>= 8;
+        if (lim[i] < sub) { lim[i] = (uint8_t)(lim[i] + 256 - sub); borrow += 1; }
+        else lim[i] = (uint8_t)(lim[i] - sub);
+      }
+      if (memcmp(v, lim, 32) >= 0) continue;
+    }
+    uint32_t mod = 0;
+    for (int i = 0; i < 32; i++) mod = (uint32_t)(((uint64_t)mod * 256 + v[i]) % upper);
+    return mod;
+  }
+}
+struct McxGenCtx {
+  uint8_t* cells;   // 1 = wall, 0 = open, index (z*size+y)*size+x
+  uint8_t* vis;
+  uint16_t* que;
+  int size;
+  McxConsensusRng rng;
+  uint32_t yieldCtr;
+};
+static inline int mcxGenIdx(const McxGenCtx* g, int x, int y, int z) {
+  return (z * g->size + y) * g->size + x;
+}
+static void mcxGenYield(McxGenCtx* g) {
+  if ((++g->yieldCtr & 0xFF) == 0) {
+#if defined(ARDUINO_ARCH_ESP32)
+    esp_task_wdt_reset();
+    delay(1);  // feed IDLE/WDT; drawing flag already sent to node
+#endif
+  }
+}
+static void mcxGenCarve(McxGenCtx* g, int x0, int y0, int z0, int x1, int y1, int z1) {
+  int width = x1 - x0, depth = y1 - y0, height = z1 - z0;
+  int mn = width < depth ? width : depth;
+  if (height < mn) mn = height;
+  if (mn <= 2) {
+    for (int z = z0; z < z1; z++)
+      for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) g->cells[mcxGenIdx(g, x, y, z)] = 0;
+    return;
+  }
+  int axis = 0, maxDim = width;
+  if (depth > maxDim) { axis = 1; maxDim = depth; }
+  if (height > maxDim) { axis = 2; }
+  int bounds[3][2] = {{x0, x1}, {y0, y1}, {z0, z1}};
+  int low = bounds[axis][0], high = bounds[axis][1];
+  int split = (int)mcxRandbelow(&g->rng, (uint32_t)(high - low - 2)) + low + 1;
+  int a[3][2], b[3][2];
+  memcpy(a, bounds, sizeof(a));
+  memcpy(b, bounds, sizeof(b));
+  a[axis][1] = split;
+  b[axis][0] = split + 1;
+  mcxGenCarve(g, a[0][0], a[1][0], a[2][0], a[0][1], a[1][1], a[2][1]);
+  mcxGenCarve(g, b[0][0], b[1][0], b[2][0], b[0][1], b[1][1], b[2][1]);
+  int passage[3];
+  passage[0] = (int)mcxRandbelow(&g->rng, (uint32_t)(x1 - x0)) + x0;
+  passage[1] = (int)mcxRandbelow(&g->rng, (uint32_t)(y1 - y0)) + y0;
+  passage[2] = (int)mcxRandbelow(&g->rng, (uint32_t)(z1 - z0)) + z0;
+  passage[axis] = split;
+  g->cells[mcxGenIdx(g, passage[0], passage[1], passage[2])] = 0;
+  passage[axis] += 1;
+  g->cells[mcxGenIdx(g, passage[0], passage[1], passage[2])] = 0;
+}
+// BFS over open cells from startIdx (never entering blockedIdx, -1 = none).
+// Returns visited count; vis[] left marked for visited cells.
+static int mcxGenBfs(McxGenCtx* g, int startIdx, int blockedIdx) {
+  int size = g->size, cells = size * size * size;
+  memset(g->vis, 0, (size_t)cells);
+  int head = 0, tail = 0;
+  g->que[tail++] = (uint16_t)startIdx;
+  g->vis[startIdx] = 1;
+  static const int8_t D[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+  while (head < tail) {
+    int ci = g->que[head++];
+    int cz = ci / (size * size), rem = ci % (size * size);
+    int cy = rem / size, cx = rem % size;
+    for (int d = 0; d < 6; d++) {
+      int nx = cx + D[d][0], ny = cy + D[d][1], nz = cz + D[d][2];
+      if (nx < 0 || ny < 0 || nz < 0 || nx >= size || ny >= size || nz >= size) continue;
+      int ni = mcxGenIdx(g, nx, ny, nz);
+      if (ni == blockedIdx || g->vis[ni] || g->cells[ni]) continue;
+      g->vis[ni] = 1;
+      g->que[tail++] = (uint16_t)ni;
+    }
+  }
+  return tail;
+}
+static bool mcxGenConnected(McxGenCtx* g, int totalOpen) {
+  return mcxGenBfs(g, 0, -1) == totalOpen;
+}
+// Exact articulation predicate: wall (x,y,z) iff its open neighbours stay
+// connected without it. Caller guarantees maze connected before the wall.
+static bool mcxGenTryWall(McxGenCtx* g, int x, int y, int z) {
+  mcxGenYield(g);
+  int size = g->size;
+  static const int8_t D[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
+  int nbrs[6], nn = 0;
+  for (int d = 0; d < 6; d++) {
+    int nx = x + D[d][0], ny = y + D[d][1], nz = z + D[d][2];
+    if (nx < 0 || ny < 0 || nz < 0 || nx >= size || ny >= size || nz >= size) continue;
+    int ni = mcxGenIdx(g, nx, ny, nz);
+    if (!g->cells[ni]) nbrs[nn++] = ni;
+  }
+  if (nn == 0) return false;  // cannot happen in a connected maze; fail safe
+  if (nn > 1) {
+    // Local 2-step fast path (node _local_wall_keeps_connected): neighbours
+    // sharing an open diagonal cell are linked without the candidate; if
+    // all link into one component the wall is provably safe. Exact same
+    // decision as the BFS below, which runs only when this cannot prove it.
+    int parent[6];
+    for (int i = 0; i < nn; i++) parent[i] = i;
+    // neighbour direction indices in D order, recovered from offsets
+    int dirs[6], nd = 0;
+    for (int d = 0; d < 6; d++) {
+      int nx = x + D[d][0], ny = y + D[d][1], nz = z + D[d][2];
+      if (nx < 0 || ny < 0 || nz < 0 || nx >= size || ny >= size || nz >= size) continue;
+      if (!g->cells[mcxGenIdx(g, nx, ny, nz)]) dirs[nd++] = d;
+    }
+    for (int i = 0; i < nd; i++) {
+      for (int j = i + 1; j < nd; j++) {
+        int ux = D[dirs[i]][0], uy = D[dirs[i]][1], uz = D[dirs[i]][2];
+        int vx = D[dirs[j]][0], vy = D[dirs[j]][1], vz = D[dirs[j]][2];
+        if (ux == -vx && uy == -vy && uz == -vz) continue;
+        int dx = x + ux + vx, dy = y + uy + vy, dz = z + uz + vz;
+        if (dx < 0 || dy < 0 || dz < 0 || dx >= size || dy >= size || dz >= size) continue;
+        if (g->cells[mcxGenIdx(g, dx, dy, dz)]) continue;
+        int ri = i, rj = j;
+        while (parent[ri] != ri) ri = parent[ri];
+        while (parent[rj] != rj) rj = parent[rj];
+        if (ri != rj) parent[ri] = rj;
+      }
+    }
+    int r0 = 0;
+    while (parent[r0] != r0) r0 = parent[r0];
+    bool linked = true;
+    for (int i = 0; i < nd; i++) {
+      int ri = i;
+      while (parent[ri] != ri) ri = parent[ri];
+      if (ri != r0) { linked = false; break; }
+    }
+    if (!linked) {
+    int ci = mcxGenIdx(g, x, y, z);
+    mcxGenBfs(g, nbrs[0], ci);
+    for (int i = 1; i < nn; i++)
+      if (!g->vis[nbrs[i]]) return false;
+    }
+  }
+  g->cells[mcxGenIdx(g, x, y, z)] = 1;
+  return true;
+}
+// Generate into a fresh malloc'd buffer (caller owns). NULL on bad input/OOM.
+static uint8_t* mcxGenerateMazeLocal(const char* seedHex, int size, int densityPpm) {
+  if (!seedHex || size < 5 || size > MAX_MAZE_DIM) return NULL;
+  size_t hexLen = strlen(seedHex);
+  if (hexLen == 0 || hexLen % 2 != 0 || hexLen > 128) return NULL;
+  McxGenCtx g;
+  memset(&g, 0, sizeof(g));
+  g.size = size;
+  g.rng.seedLen = hexLen / 2;
+  for (size_t i = 0; i < g.rng.seedLen; i++) {
+    int hi = hexNib(seedHex[i * 2]), lo = hexNib(seedHex[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return NULL;
+    g.rng.seed[i] = (uint8_t)((hi << 4) | lo);
+  }
+  int cells = size * size * size;
+  g.cells = (uint8_t*)malloc((size_t)cells);
+  g.vis = (uint8_t*)malloc((size_t)cells);
+  g.que = (uint16_t*)malloc((size_t)cells * sizeof(uint16_t));
+  uint16_t* openList = (uint16_t*)malloc((size_t)cells * sizeof(uint16_t));
+  if (!g.cells || !g.vis || !g.que || !openList) {
+    free(g.cells); free(g.vis); free(g.que); free(openList);
+    return NULL;
+  }
+  memset(g.cells, 1, (size_t)cells);
+  mcxGenCarve(&g, 0, 0, 0, size, size, size);
+  g.cells[0] = 0;
+  g.cells[cells - 1] = 0;
+  int totalOpen = 0;
+  for (int i = 0; i < cells; i++) if (!g.cells[i]) totalOpen++;
+  if (!mcxGenConnected(&g, totalOpen)) {
+    memset(g.cells, 0, (size_t)cells);
+    totalOpen = cells;
+  }
+  double densityRatio = densityPpm / 1000000.0;
+  if (densityRatio < 0.25) densityRatio = 0.25;
+  if (densityRatio > 0.90) densityRatio = 0.90;
+  int nOpen = 0;
+  for (int z = 0; z < size; z++)
+    for (int y = 0; y < size; y++)
+      for (int x = 0; x < size; x++) {
+        if (g.cells[mcxGenIdx(&g, x, y, z)]) continue;
+        if ((x == 0 && y == 0 && z == 0) ||
+            (x == size - 1 && y == size - 1 && z == size - 1)) continue;
+        openList[nOpen++] = (uint16_t)mcxGenIdx(&g, x, y, z);
+      }
+  for (int i = nOpen - 1; i > 0; i--) {
+    int j = (int)mcxRandbelow(&g.rng, (uint32_t)(i + 1));
+    uint16_t t = openList[i]; openList[i] = openList[j]; openList[j] = t;
+    mcxGenYield(&g);
+  }
+  int extra = (int)(nOpen * densityRatio);
+  for (int i = 0; i < extra; i++) {
+    int ci = openList[i];
+    int cz = ci / (size * size), rem = ci % (size * size);
+    if (mcxGenTryWall(&g, rem % size, rem / size, cz)) totalOpen--;
+  }
+  for (int axis = 0; axis < 3; axis++) {
+    for (int a = 0; a < size; a++) {
+      for (int b = 0; b < size; b++) {
+        int run = 0;
+        for (int c = 0; c < size; c++) {
+          int coords[3];
+          coords[axis] = c;
+          coords[(axis + 1) % 3] = a;
+          coords[(axis + 2) % 3] = b;
+          int x = coords[0], y = coords[1], z = coords[2];
+          if (!g.cells[mcxGenIdx(&g, x, y, z)]) {
+            run++;
+            if (run >= 2 && mcxRandbelow(&g.rng, 100) < 95) {
+              if (!((x == 0 && y == 0 && z == 0) ||
+                    (x == size - 1 && y == size - 1 && z == size - 1))) {
+                if (mcxGenTryWall(&g, x, y, z)) totalOpen--;
+              }
+              run = 0;
+            }
+          } else {
+            run = 0;
+          }
+        }
+      }
+    }
+  }
+  if (!mcxGenConnected(&g, totalOpen)) memset(g.cells, 0, (size_t)cells);
+  free(g.vis);
+  free(g.que);
+  free(openList);
+  return g.cells;
+}
+
 // ── secp256k1 signing (micro-ecc) ───────────────────────────────────────────
 static uint8_t gPriv[32];   // declared early: mcxSign below needs it
 
@@ -2635,19 +2909,17 @@ static uint32_t gLastFrameMs = 0;
 static uint32_t gConnectedMs = 0;
 static uint32_t gRegisterSentMs = 0;
 static bool     gWsBegun = false;   // begin() called exactly once (see wsEnsureBegun)
-static char     gNodeHost[64] = ""; // active node host: registry pick, else MCX_NODE_HOST
+static char     gNodeHost[64] = ""; // active node host (MCX_NODE_HOST)
 static uint16_t gNodePort = 0;      // active node port
 static uint8_t  gRegFailStreak = 0;
-static uint8_t  gRegistryIdx = 0;       // registry candidate currently in use
-static bool     gRegistryExhausted = false; // no (further) usable registry entry
-static bool     gOnConfigFallback = false;  // active node is MCX_NODE_HOST
 static bool     gConnectedSinceBegin = false; // any CONNECTED since last begin()
 static uint32_t gWsBeginMs = 0;         // millis() of the current begin()
 static uint32_t gLastRepickMs = 0;      // millis() of the last re-pick
 static bool     gNtpOk = false;
 static bool     gNtpDead = false;   // NTP unreachable: proceed without time sync (see ntpWatchdog)
 static uint32_t gNtpWaitStartMs = 0;
-static bool     gMazeTooBig = false; // latest maze exceeds MAX_MAZE_DIM: wait loudly, do not reconnect-spin
+static bool     gMazeTooBig = false;
+static uint32_t gLocalGenOk = 0, gLocalGenMismatch = 0, gLocalGenFail = 0; // latest maze exceeds MAX_MAZE_DIM: wait loudly, do not reconnect-spin
 static bool     gMazeAskDone = false;
 static uint32_t gLastPingMs = 0;      // last uptime_ping sent
 
@@ -3346,6 +3618,17 @@ static void sendUptimePing(uint32_t now) {
   if (n > 0 && n < (int)sizeof(out) && wsSend(out, (size_t)n)) gLastPingMs = now;
 }
 
+// miner_drawing: tell the node this miner is drawing (generating) its
+// maze locally; node logs it, lottery eligibility unchanged.
+static void sendMinerDrawing(bool drawing, int size) {
+  char out[320];
+  int n = snprintf(out, sizeof(out),
+      "{\"type\":\"miner_drawing\",\"miner_id\":\"%s\",\"maze_id\":\"%s\","
+      "\"size\":%d,\"drawing\":%s}",
+      gMinerId, gPubHex, size, drawing ? "true" : "false");
+  if (n > 0 && n < (int)sizeof(out)) wsSend(out, (size_t)n);
+}
+
 static void pingTick(uint32_t now) {
   if (!gWsUp || !gRegistered) return;
   if ((now - gLastPingMs) >= UPTIME_PING_INTERVAL_MS) sendUptimePing(now);
@@ -3477,84 +3760,14 @@ static void doReconnect(const char* why) {
   webSocket.disconnect();
 }
 
-// Registry reader: one HTTPS GET of the node list, returning the idx-th
-// usable PLAIN-ws:// node (0-based). The ESP has no TLS WebSocket client,
-// so wss:// (tunnel) entries are skipped, never dialled: dialling plain
-// TCP at a tunnel host would refuse/time out forever. A bad or hostile
-// list fails the JSON parse below and returns false, so the caller falls
-// back to the configured node. The list is public data and the miner's
-// key never leaves the board on this link. TLS runs without a bundled
-// root (setInsecure): the sketch ships no CA bundle to download.
-// Bounded by the HTTPClient timeout (5 s).
-static bool fetchRegistryNodeIdx(uint8_t idx) {
-#if !MCX_REGISTRY_ENABLED
-  (void)idx;
-  return false;
-#else
-  WiFiClientSecure tls;
-  tls.setInsecure();
-  HTTPClient http;
-  http.setTimeout(5000);
-  if (!http.begin(tls, MCX_REGISTRY_URL)) return false;
-  int code = http.GET();
-  if (code != HTTP_CODE_OK) { http.end(); return false; }
-  String body = http.getString();
-  http.end();
-  if (body.length() == 0 || body.length() > 8192) return false;
-  JsonDocument doc;
-  if (deserializeJson(doc, body.c_str(), body.length())) return false;
-  JsonArrayConst nodes = doc["nodes"].as<JsonArrayConst>();
-  if (nodes.isNull() || nodes.size() == 0) return false;
-  uint8_t usable = 0;
-  for (size_t ni = 0; ni < nodes.size(); ni++) {
-    JsonVariantConst entry = nodes[ni];
-    char host[64];
-    uint16_t port = 0;
-    const char* wsUrl = entry["ws_url"] | "";
-    if (*wsUrl) {
-      // Tunnel entries are wss:// — the ESP cannot do TLS WebSockets.
-      if (strncmp(wsUrl, "ws://", 5) != 0) continue;
-      const char* h = wsUrl + 5;
-      const char* slash = strchr(h, '/');
-      size_t hostLen = slash ? (size_t)(slash - h) : strlen(h);
-      const char* colon = (const char*)memchr(h, ':', hostLen);
-      port = MCX_NODE_PORT;
-      if (colon) {
-        port = (uint16_t)atoi(colon + 1);
-        hostLen = (size_t)(colon - h);
-      }
-      if (hostLen == 0 || hostLen >= sizeof(host) || port == 0) continue;
-      memcpy(host, h, hostLen);
-      host[hostLen] = '\0';
-    } else {
-      const char* ip = entry["ip"] | "";
-      int portNum = entry["ws_port"] | 0;
-      if (!*ip || portNum <= 0 || portNum > 65535) continue;
-      strncpy(host, ip, sizeof(host) - 1);
-      host[sizeof(host) - 1] = '\0';
-      port = (uint16_t)portNum;
-    }
-    if (usable < idx) { usable++; continue; }
-    strncpy(gNodeHost, host, sizeof(gNodeHost) - 1);
-    gNodeHost[sizeof(gNodeHost) - 1] = '\0';
-    gNodePort = port;
-    logf_("WS", "registry node #%d %s:%d", (int)idx, gNodeHost, (int)gNodePort);
-    return true;
-  }
-  return false;
-#endif
-}
-
 static void pickConfiguredNode() {
   strncpy(gNodeHost, MCX_NODE_HOST, sizeof(gNodeHost) - 1);
   gNodeHost[sizeof(gNodeHost) - 1] = '\0';
   gNodePort = MCX_NODE_PORT;
 }
 
-// (Re-)begin the WS client on the current gNodeHost/gNodePort. Called once
-// per pick, never in a tight loop: begin() re-arms the library's reconnect
-// timer, so re-picks are rate-limited to one per WS_REPICK_AFTER_MS (see
-// wsWatchdog) and never happen for a pick that has ever connected.
+// Begin the WS client on the current gNodeHost/gNodePort. Called once;
+// begin() re-arms the library's reconnect timer, which owns redial.
 static void wsBeginCurrent() {
   IPAddress ip;
   if (WiFi.hostByName(gNodeHost, ip)) {
@@ -3571,23 +3784,16 @@ static void wsBeginCurrent() {
   if (gPhase != PH_CHALLENGE) gPhase = PH_REGISTER;
 }
 
-// Called when WiFi is up. Picks the first usable registry node (registry
-// first, per Xaver's order) and begins the client once. A pick that never
-// connects is re-picked by wsWatchdog (next registry entry, then the
-// configured node); a pick that connected at least once is left to the
-// library's own redial. NTP must NOT delay this: it never gated the TCP
+// Called when WiFi is up. Begins the client once on the configured
+// node (MCX_NODE_HOST, seed IP by default); the library's own redial
+// owns reconnects. NTP must NOT delay this: it never gated the TCP
 // client, and it no longer gates REGISTER either — a dead NTP path can
 // never leave the client permanently uninitialized.
 static void wsEnsureBegun() {
   if (gWsBegun) return;
   if (WiFi.status() != WL_CONNECTED) return;
-  gRegistryIdx = 0;
-  if (!fetchRegistryNodeIdx(0)) {
-    pickConfiguredNode();
-    gOnConfigFallback = true;
-    gRegistryExhausted = true;
-    logf_("WS", "registry unavailable, using configured node %s:%d", gNodeHost, (int)gNodePort);
-  }
+  pickConfiguredNode();
+  logf_("WS", "using configured node %s:%d", gNodeHost, (int)gNodePort);
   wsBeginCurrent();
 }
 // ======= BLOCK SIGNING =======
@@ -3809,6 +4015,58 @@ static bool adoptMazeArr(JsonVariantConst arr, int size) {
   return true;
 }
 
+// Self-draw: generate maze locally from seed, verify root, adopt on match.
+// Returns false (caller falls back to node-sent maze) on any failure.
+static bool trySelfDrawMaze(int size, const char* seedHex, int densityPpm,
+                            const char* mazeRoot, const char* where) {
+  if (!seedHex || !*seedHex || !mazeRoot || strlen(mazeRoot) != 64) return false;
+  if (size < 5 || size > MAX_MAZE_DIM) return false;
+  sendMinerDrawing(true, size);
+  uint32_t t0 = millis();
+  uint8_t* cells = mcxGenerateMazeLocal(seedHex, size, densityPpm);
+  sendMinerDrawing(false, size);
+  if (!cells) {
+    gLocalGenFail++;
+    logf_("LOCAL-GEN", "%s size=%d generation failed/OOM, using node maze", where, size);
+    return false;
+  }
+  int ncells = size * size * size;
+  uint8_t root[32];
+  keccak256(cells, (size_t)ncells, root);
+  char rootHex[65];
+  hexEncode(root, 32, rootHex);
+  bool match = true;
+  for (int i = 0; i < 64; i++) {
+    char a = rootHex[i], b = mazeRoot[i];
+    if (b >= 'A' && b <= 'F') b = (char)(b - 'A' + 'a');
+    if (a != b) { match = false; break; }
+  }
+  if (!match) {
+    gLocalGenMismatch++;
+    logf_("LOCAL-GEN", "%s size=%d root MISMATCH local=%.12s node=%.12s, using node maze",
+          where, size, rootHex, mazeRoot);
+    free(cells);
+    return false;
+  }
+  if (!ensureMazeCap(ncells) || !ensureBfsCap(ncells)) {
+    gLocalGenFail++;
+    free(cells);
+    logf_("LOCAL-GEN", "%s size=%d alloc failed, using node maze", where, size);
+    return false;
+  }
+  gMazeTooBig = false;
+  gDim = size;
+  memcpy(gCells, cells, (size_t)ncells);
+  free(cells);
+  clearStreamedMaze();
+  gLocalGenOk++;
+  logf_("LOCAL-GEN", "%s size=%d root MATCH %.12s took %lums, using LOCAL maze (ok=%lu mismatch=%lu fail=%lu)",
+        where, size, rootHex, (unsigned long)(millis() - t0),
+        (unsigned long)gLocalGenOk, (unsigned long)gLocalGenMismatch,
+        (unsigned long)gLocalGenFail);
+  return true;
+}
+
 // Read a coordinate triple without narrowing or wrapping malformed JSON values
 // into int8_t. Maze dimensions are <= MAX_MAZE_DIM, so accepted values fit.
 static bool readMazeCoord(JsonArrayConst a, int size, int8_t out[3]) {
@@ -3892,8 +4150,10 @@ static void resetRoundState(bool newMaze) {
 static void handleMazeInit(JsonDocument& doc) {
   int size = doc["size"] | 0;
   JsonVariantConst arr = doc["maze"];
-  if (arr.isNull()) { logf_("MAZE", "maze_init missing maze"); doReconnect("maze_init missing maze"); return; }
-  if (!adoptMazeArr(arr, size)) {
+  bool selfDrawn = trySelfDrawMaze(size, doc["seed_hex"] | (const char*)"",
+      doc["density_ppm"] | 500000, doc["maze_root"] | (const char*)"", "maze_init");
+  if (!selfDrawn && arr.isNull() && !gStreamValid) { logf_("MAZE", "maze_init missing maze"); doReconnect("maze_init missing maze"); return; }
+  if (!selfDrawn && !adoptMazeArr(arr, size)) {
     if (gMazeTooBig) waitForSupportedMaze("maze_init");
     else doReconnect("bad maze_init");
     return;
@@ -3930,7 +4190,9 @@ static void handleMazeState(JsonDocument& doc) {
   if (st.isNull()) { logf_("SYNC", "maze_state without state"); gAwait = AWAIT_NONE; return; }
   JsonVariantConst arr = st["maze"];
   int size = st["size"] | 0;
-  if (arr.isNull() || !adoptMazeArr(arr, size)) {
+  bool selfDrawn = trySelfDrawMaze(size, st["seed_hex"] | (const char*)"",
+      st["walldensityppm"] | 500000, st["mazeroot"] | (const char*)"", "maze_state");
+  if (!selfDrawn && (arr.isNull() && !gStreamValid || !adoptMazeArr(arr, size))) {
     gAwait = AWAIT_NONE;
     if (gMazeTooBig) waitForSupportedMaze("maze_state");
     else doReconnect("bad maze_state");
@@ -3981,7 +4243,7 @@ static void handleMoveAck(JsonDocument& doc) {
     const bool caught = !st.isNull() && (st["caught"] | false);
     const bool goalMoved = !st.isNull() && (st["goal_moved"] | false);
     const bool goalCaught = caught && !st["newsize"].isNull();
-    const bool hasNewMaze = !doc["maze"].isNull();
+    const bool hasNewMaze = !doc["maze"].isNull() || gStreamValid || !doc["seed_hex"].isNull();
 
     if (hasNewMaze) {
       // Goal catches and ghost catches both replace the maze. Adopt the NEW
@@ -3989,7 +4251,9 @@ static void handleMoveAck(JsonDocument& doc) {
       // state.position in a caught ack may describe the old maze and must not
       // be validated against the new maze dimensions.
       const int size = doc["size"] | 0;
-      if (!adoptMazeArr(doc["maze"].as<JsonVariantConst>(), size)) {
+      bool selfDrawn = trySelfDrawMaze(size, doc["seed_hex"] | (const char*)"",
+          doc["density_ppm"] | 500000, doc["maze_root"] | (const char*)"", "catch");
+      if (!selfDrawn && !adoptMazeArr(doc["maze"].as<JsonVariantConst>(), size)) {
         if (gMazeTooBig) waitForSupportedMaze("maze_move_ack");
         else doReconnect("bad maze in move ack");
         return;
@@ -4363,7 +4627,57 @@ static bool streamParseMaze(const char* s, size_t n, uint8_t** outCells,
   return true;
 }
 
-// Find the "maze" key's array span in a JSON message. String-aware: only a
+// Sparse wire maze: {"open":[[x,y,z],...],"size":N} (maze_init/maze_state).
+// Stream-parse ints: triples of open coords, final int is size. Builds
+// all-walls cells then clears open cells. Fallback only; self-draw is
+// primary. Returns false on malformed/oversize (caller still redacts).
+static bool streamParseSparseMaze(const char* s, size_t n, uint8_t** outCells,
+                                  int* outDim, bool* outTooBig) {
+  if (!s || n == 0 || !outCells || !outDim || !outTooBig) return false;
+  *outCells = NULL; *outDim = 0; *outTooBig = false;
+  // First pass: count ints and capture last (size).
+  int count = 0; long last = -1;
+  for (size_t i = 0; i < n; i++) {
+    if ((s[i] >= '0' && s[i] <= '9') ||
+        (s[i] == '-' && i + 1 < n && s[i+1] >= '0' && s[i+1] <= '9')) {
+      long v = strtol(s + i, NULL, 10);
+      last = v; count++;
+      if (s[i] == '-') i++;
+      while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+      i--;
+    }
+  }
+  if (count < 4 || (count - 1) % 3 != 0) return false;
+  int dim = (int)last;
+  if (dim < 5) return false;
+  if (dim > MAX_MAZE_DIM) { *outTooBig = true; return false; }
+  int cells = dim * dim * dim;
+  uint8_t* buf = (uint8_t*)malloc((size_t)cells);
+  if (!buf) return false;
+  memset(buf, 1, (size_t)cells);
+  int idx = 0; long triple[3];
+  for (size_t i = 0; i < n && idx < count - 1; i++) {
+    if ((s[i] >= '0' && s[i] <= '9') ||
+        (s[i] == '-' && i + 1 < n && s[i+1] >= '0' && s[i+1] <= '9')) {
+      triple[idx % 3] = strtol(s + i, NULL, 10);
+      idx++;
+      if (idx % 3 == 0) {
+        long x = triple[0], y = triple[1], z = triple[2];
+        if (x < 0 || y < 0 || z < 0 || x >= dim || y >= dim || z >= dim) {
+          free(buf); return false;
+        }
+        buf[(z * dim + y) * dim + x] = 0;
+      }
+      if (s[i] == '-') i++;
+      while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+      i--;
+    }
+  }
+  *outCells = buf; *outDim = dim;
+  return true;
+}
+
+// Find the "maze" key's array/object span in a JSON message. String-aware: only a
 // real object key matches, never the word inside a string value. Returns
 // true with [start,end) = the array including brackets.
 static bool findMazeSpan(const char* payload, size_t len,
@@ -4391,7 +4705,7 @@ static bool findMazeSpan(const char* payload, size_t len,
     k++;
     while (k < len && (payload[k] == ' ' || payload[k] == '\t' ||
                        payload[k] == '\n' || payload[k] == '\r')) k++;
-    if (k >= len || payload[k] != '[') continue;
+    if (k >= len || (payload[k] != '[' && payload[k] != '{')) continue;
     int depth = 0;
     bool inStr = false;
     size_t e = k;
@@ -4403,8 +4717,8 @@ static bool findMazeSpan(const char* payload, size_t len,
         continue;
       }
       if (c == '"') { inStr = true; continue; }
-      if (c == '[') depth++;
-      else if (c == ']') { depth--; if (depth == 0) { e++; break; } }
+      if (c == '[' || c == '{') depth++;
+      else if (c == ']' || c == '}') { depth--; if (depth == 0) { e++; break; } }
     }
     if (depth != 0) return false;
     *outStart = k;
@@ -4461,9 +4775,13 @@ static void handleMessage(const char* payload, size_t len) {
     uint8_t* cells = NULL;
     int dim = 0;
     bool tooBig = false;
-    bool streamOk = streamParseMaze(payload + mazeStart, mazeEnd - mazeStart,
-                                    &cells, &dim, &tooBig);
-    if (streamOk || tooBig) {
+    bool sparseObj = payload[mazeStart] == '{';
+    bool streamOk = sparseObj
+        ? streamParseSparseMaze(payload + mazeStart, mazeEnd - mazeStart,
+                                &cells, &dim, &tooBig)
+        : streamParseMaze(payload + mazeStart, mazeEnd - mazeStart,
+                          &cells, &dim, &tooBig);
+    if (streamOk || tooBig || sparseObj) {
       if (streamOk) {
         clearStreamedMaze();
         gStreamCells = cells;
@@ -4779,35 +5097,6 @@ static void wsWatchdog(uint32_t now) {
     }
   }
 
-  // Re-pick: the current pick has never connected since begin() and the
-  // library has had a full minute to dial it — it is dead, refused, or a
-  // tunnel the plain-TCP client cannot reach. Try the next usable registry
-  // entry, then the configured node. Rate-limited to one re-pick per
-  // WS_REPICK_AFTER_MS, and never after falling back to the configured
-  // node (the library keeps redialling that one).
-  if (!gWsUp && gWsBegun && !gConnectedSinceBegin && !gOnConfigFallback &&
-      (now - gWsBeginMs) > WS_REPICK_AFTER_MS &&
-      (now - gLastRepickMs) > WS_REPICK_AFTER_MS) {
-    gLastRepickMs = now;
-    bool picked = false;
-    if (!gRegistryExhausted) {
-      uint8_t next = (uint8_t)(gRegistryIdx + 1);
-      if (fetchRegistryNodeIdx(next)) {
-        gRegistryIdx = next;
-        picked = true;
-      } else {
-        gRegistryExhausted = true;
-      }
-    }
-    if (!picked) {
-      pickConfiguredNode();
-      gOnConfigFallback = true;
-      logf_("WS", "no more registry nodes, falling back to configured node %s:%d",
-            gNodeHost, (int)gNodePort);
-    }
-    webSocket.disconnect();
-    wsBeginCurrent();
-  }
 
   // awaiting-reply timeouts
   if (gAwait != AWAIT_NONE) {
