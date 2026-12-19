@@ -163,12 +163,60 @@ enum WStype_t {
   WStype_PING = 9,
   WStype_PONG = 10
 };
+// micro-ecc shim types MUST be declared here, before the includes below:
+// Arduino's auto-prototype generator inserts prototypes for uECC_secp256k1()
+// / uECC_set_rng() / uECC_sign() etc. right after the includes, so if these
+// typedefs only appear at the shim definition (~line 270) the generated
+// prototypes fail with "'uECC_Curve' does not name a type" (seen on
+// Arduino 1.8.19 + ESP32 core 4.0.0).
+struct uECC_Curve_t { int unused; };
+typedef const struct uECC_Curve_t* uECC_Curve;
+typedef int (*uECC_RNG_Function)(uint8_t* dest, unsigned size);
 class JsonDocument;
 class JsonVariantConst;
 class JsonArrayConst;
 class JsonObjectConst;
 class DeserializationError;
 class WebSocketsClient;
+// ── mbedTLS legacy-header shim (ESP32 Arduino core 4.x / TF-PSA) ──────────
+// Core 4.0.0 removed mbedtls/sha256.h, sha1.h, base64.h, ecdsa.h and
+// entropy.h (moved to TF-PSA private headers), so including them fails.
+// When they are absent, the small API surface this sketch uses is declared
+// here and implemented in-file further below, AFTER the includes (bodies
+// must not sit before the includes: Arduino inserts auto-prototypes at the
+// first function definition, and prototypes referencing ecp/esp types fail
+// if that point precedes their headers). On older cores the real headers
+// are used and this block is inert.
+#if !__has_include(<mbedtls/sha256.h>)
+#define MCX_OWN_MBEDTLS_LEGACY 1
+typedef struct {
+  uint32_t state[8];
+  uint64_t total_len;
+  uint8_t buf[64];
+  size_t buf_len;
+} mbedtls_sha256_context;
+static void mbedtls_sha256_init(mbedtls_sha256_context* c);
+static void mbedtls_sha256_free(mbedtls_sha256_context* c);
+static int mbedtls_sha256_starts(mbedtls_sha256_context* c, int is224);
+static int mbedtls_sha256_update(mbedtls_sha256_context* c, const unsigned char* in, size_t len);
+static int mbedtls_sha256_finish(mbedtls_sha256_context* c, unsigned char out[32]);
+static int mbedtls_sha256_starts_ret(mbedtls_sha256_context* c, int is224);
+static int mbedtls_sha256_update_ret(mbedtls_sha256_context* c, const unsigned char* in, size_t len);
+static int mbedtls_sha256_finish_ret(mbedtls_sha256_context* c, unsigned char out[32]);
+#if !__has_include(<mbedtls/sha1.h>)
+static int mbedtls_sha1(const unsigned char* in, size_t len, unsigned char out[20]);
+static int mbedtls_sha1_ret(const unsigned char* in, size_t len, unsigned char out[20]);
+#endif
+#if !__has_include(<mbedtls/base64.h>)
+static int mbedtls_base64_encode(unsigned char* dst, size_t dlen, size_t* olen,
+                                 const unsigned char* src, size_t slen);
+static int mbedtls_base64_decode(unsigned char* dst, size_t dlen, size_t* olen,
+                                 const unsigned char* src, size_t slen);
+#endif
+#ifndef MBEDTLS_ERR_ENTROPY_SOURCE_FAILED
+#define MBEDTLS_ERR_ENTROPY_SOURCE_FAILED (-0x003C)
+#endif
+#endif  // !__has_include(<mbedtls/sha256.h>)
 
 #if !defined(ARDUINO_ARCH_ESP32)
 #error "esp_miner.ino targets ESP32 / ESP32-S3 boards."
@@ -201,14 +249,202 @@ class WebSocketsClient;
 #endif
 #include <LittleFS.h>
 #include <time.h>
+#if __has_include(<mbedtls/sha256.h>)
 #include <mbedtls/sha256.h>
+#endif
+#if __has_include(<mbedtls/base64.h>)
 #include <mbedtls/base64.h>
+#endif
 #include <mbedtls/version.h>
 #include <mbedtls/ecp.h>
+#if __has_include(<mbedtls/ecdsa.h>)
 #include <mbedtls/ecdsa.h>
+#endif
 #include <mbedtls/bignum.h>
+#if __has_include(<mbedtls/entropy.h>)
 #include <mbedtls/entropy.h>
+#endif
+#if __has_include(<mbedtls/sha1.h>)
 #include <mbedtls/sha1.h>
+#endif
+#if defined(MCX_OWN_MBEDTLS_LEGACY)
+// ecdsa.h is gone in core 4.x but the symbols remain in libtfpsacrypto;
+// declare the two entry points this sketch uses (signatures unchanged
+// from mbedTLS 3.x ecdsa.h).
+extern "C" {
+int mbedtls_ecdsa_sign(mbedtls_ecp_group* grp, mbedtls_mpi* r, mbedtls_mpi* s,
+                       const mbedtls_mpi* d, const unsigned char* buf, size_t blen,
+                       int (*f_rng)(void*, unsigned char*, size_t), void* p_rng);
+int mbedtls_ecdsa_verify(mbedtls_ecp_group* grp, const unsigned char* buf, size_t blen,
+                         const mbedtls_ecp_point* Q, const mbedtls_mpi* r,
+                         const mbedtls_mpi* s);
+}
+#endif
+#if defined(MCX_OWN_MBEDTLS_LEGACY)
+// In-file SHA-256/SHA-1/base64 (see declaration block near top of file).
+#include <string.h>
+static uint32_t mcx_rotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+static void mcx_sha256_block(uint32_t st[8], const uint8_t* p) {
+  static const uint32_t K[64] = {
+    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+  uint32_t w[64];
+  for (int i = 0; i < 16; i++)
+    w[i] = ((uint32_t)p[i*4] << 24) | ((uint32_t)p[i*4+1] << 16) | ((uint32_t)p[i*4+2] << 8) | p[i*4+3];
+  for (int i = 16; i < 64; i++) {
+    uint32_t s0 = mcx_rotr32(w[i-15],7) ^ mcx_rotr32(w[i-15],18) ^ (w[i-15] >> 3);
+    uint32_t s1 = mcx_rotr32(w[i-2],17) ^ mcx_rotr32(w[i-2],19) ^ (w[i-2] >> 10);
+    w[i] = w[i-16] + s0 + w[i-7] + s1;
+  }
+  uint32_t a=st[0],b=st[1],c=st[2],d=st[3],e=st[4],f=st[5],g=st[6],h=st[7];
+  for (int i = 0; i < 64; i++) {
+    uint32_t S1 = mcx_rotr32(e,6) ^ mcx_rotr32(e,11) ^ mcx_rotr32(e,25);
+    uint32_t ch = (e & f) ^ (~e & g);
+    uint32_t t1 = h + S1 + ch + K[i] + w[i];
+    uint32_t S0 = mcx_rotr32(a,2) ^ mcx_rotr32(a,13) ^ mcx_rotr32(a,22);
+    uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
+    uint32_t t2 = S0 + mj;
+    h=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
+  }
+  st[0]+=a; st[1]+=b; st[2]+=c; st[3]+=d; st[4]+=e; st[5]+=f; st[6]+=g; st[7]+=h;
+}
+static void mbedtls_sha256_init(mbedtls_sha256_context* c) { memset(c, 0, sizeof(*c)); }
+static void mbedtls_sha256_free(mbedtls_sha256_context* c) { memset(c, 0, sizeof(*c)); }
+static int mbedtls_sha256_starts(mbedtls_sha256_context* c, int is224) {
+  (void)is224; // sketch only ever hashes SHA-256
+  static const uint32_t H0[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
+                                 0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+  memcpy(c->state, H0, sizeof(H0)); c->total_len = 0; c->buf_len = 0;
+  return 0;
+}
+static int mbedtls_sha256_update(mbedtls_sha256_context* c, const unsigned char* in, size_t len) {
+  c->total_len += len;
+  while (len > 0) {
+    size_t take = 64 - c->buf_len; if (take > len) take = len;
+    memcpy(c->buf + c->buf_len, in, take); c->buf_len += take; in += take; len -= take;
+    if (c->buf_len == 64) { mcx_sha256_block(c->state, c->buf); c->buf_len = 0; }
+  }
+  return 0;
+}
+static int mbedtls_sha256_finish(mbedtls_sha256_context* c, unsigned char out[32]) {
+  uint64_t bits = c->total_len * 8;
+  uint8_t pad = 0x80;
+  // Append padding without disturbing total_len bookkeeping for length field.
+  size_t save_len = c->buf_len;
+  c->buf[c->buf_len++] = pad;
+  if (c->buf_len > 56) {
+    while (c->buf_len < 64) c->buf[c->buf_len++] = 0;
+    mcx_sha256_block(c->state, c->buf); c->buf_len = 0;
+  }
+  while (c->buf_len < 56) c->buf[c->buf_len++] = 0;
+  for (int i = 7; i >= 0; i--) c->buf[c->buf_len++] = (uint8_t)(bits >> (i * 8));
+  mcx_sha256_block(c->state, c->buf);
+  (void)save_len;
+  for (int i = 0; i < 8; i++) {
+    out[i*4] = (uint8_t)(c->state[i] >> 24); out[i*4+1] = (uint8_t)(c->state[i] >> 16);
+    out[i*4+2] = (uint8_t)(c->state[i] >> 8); out[i*4+3] = (uint8_t)c->state[i];
+  }
+  return 0;
+}
+static int mbedtls_sha256_starts_ret(mbedtls_sha256_context* c, int is224) { return mbedtls_sha256_starts(c, is224); }
+static int mbedtls_sha256_update_ret(mbedtls_sha256_context* c, const unsigned char* in, size_t len) { return mbedtls_sha256_update(c, in, len); }
+static int mbedtls_sha256_finish_ret(mbedtls_sha256_context* c, unsigned char out[32]) { return mbedtls_sha256_finish(c, out); }
+#if !__has_include(<mbedtls/sha1.h>)
+// SHA-1 one-shot (WebSocket accept key only).
+static int mbedtls_sha1(const unsigned char* in, size_t len, unsigned char out[20]) {
+  uint32_t h[5] = {0x67452301,0xEFCDAB89,0x98BADCFE,0x10325476,0xC3D2E1F0};
+  uint64_t bits = (uint64_t)len * 8;
+  size_t padded = ((len + 9 + 63) / 64) * 64;
+  for (size_t off = 0; off < padded; off += 64) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++) {
+      uint32_t v = 0;
+      for (int j = 0; j < 4; j++) {
+        size_t idx = off + i * 4 + j; uint8_t byte;
+        if (idx < len) byte = in[idx];
+        else if (idx == len) byte = 0x80;
+        else if (idx >= padded - 8) byte = (uint8_t)(bits >> ((padded - 1 - idx) * 8));
+        else byte = 0;
+        v = (v << 8) | byte;
+      }
+      w[i] = v;
+    }
+    for (int i = 16; i < 80; i++) { uint32_t x = w[i-3]^w[i-8]^w[i-14]^w[i-16]; w[i] = (x << 1) | (x >> 31); }
+    uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4];
+    for (int i = 0; i < 80; i++) {
+      uint32_t f, k;
+      if (i < 20) { f = (b & c) | (~b & d); k = 0x5A827999; }
+      else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
+      else { f = b ^ c ^ d; k = 0xCA62C1D6; }
+      uint32_t t = ((a << 5) | (a >> 27)) + f + e + k + w[i];
+      e=d; d=c; c=(b << 30) | (b >> 2); b=a; a=t;
+    }
+    h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e;
+  }
+  for (int i = 0; i < 5; i++) {
+    out[i*4]=(uint8_t)(h[i]>>24); out[i*4+1]=(uint8_t)(h[i]>>16);
+    out[i*4+2]=(uint8_t)(h[i]>>8); out[i*4+3]=(uint8_t)h[i];
+  }
+  return 0;
+}
+static int mbedtls_sha1_ret(const unsigned char* in, size_t len, unsigned char out[20]) { return mbedtls_sha1(in, len, out); }
+#endif
+#if !__has_include(<mbedtls/base64.h>)
+// base64 encode/decode (same contract as mbedtls: 0 ok, olen set; encode
+// NUL-terminates when there is room, returns nonzero if dst too small).
+static int mbedtls_base64_encode(unsigned char* dst, size_t dlen, size_t* olen,
+                                        const unsigned char* src, size_t slen) {
+  static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t need = ((slen + 2) / 3) * 4;
+  *olen = need;
+  if (dlen < need + 1) return -1;
+  size_t o = 0;
+  for (size_t i = 0; i < slen; i += 3) {
+    uint32_t v = (uint32_t)src[i] << 16;
+    if (i + 1 < slen) v |= (uint32_t)src[i+1] << 8;
+    if (i + 2 < slen) v |= src[i+2];
+    dst[o++] = (unsigned char)T[(v >> 18) & 63];
+    dst[o++] = (unsigned char)T[(v >> 12) & 63];
+    dst[o++] = (unsigned char)(i + 1 < slen ? T[(v >> 6) & 63] : '=');
+    dst[o++] = (unsigned char)(i + 2 < slen ? T[v & 63] : '=');
+  }
+  dst[o] = 0;
+  return 0;
+}
+static int mbedtls_base64_decode(unsigned char* dst, size_t dlen, size_t* olen,
+                                        const unsigned char* src, size_t slen) {
+  auto val = [](unsigned char ch) -> int {
+    if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+    if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+    if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+    if (ch == '+') return 62;
+    if (ch == '/') return 63;
+    return -1;
+  };
+  size_t o = 0; int acc = 0, nbits = 0;
+  for (size_t i = 0; i < slen; i++) {
+    unsigned char ch = src[i];
+    if (ch == '=' || ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t') continue;
+    int v = val(ch); if (v < 0) return -1;
+    acc = (acc << 6) | v; nbits += 6;
+    if (nbits >= 8) {
+      nbits -= 8;
+      if (o >= dlen) return -1;
+      dst[o++] = (unsigned char)(acc >> nbits);
+    }
+  }
+  *olen = o;
+  return 0;
+}
+#endif  // !__has_include(<mbedtls/base64.h>)
+#endif  // MCX_OWN_MBEDTLS_LEGACY
 #include <esp_heap_caps.h>
 // The task-watchdog API exists in both Arduino-ESP32 2.x and 3.x. Include its
 // header for both; only the configuration/reconfigure API is version-gated.
@@ -267,10 +503,9 @@ static const char* mcxStageName(uint32_t st) {
 #error "mbedTLS secp256k1 curve is not enabled in this ESP-IDF config"
 #endif
 
-struct uECC_Curve_t { int unused; };
-typedef const struct uECC_Curve_t* uECC_Curve;
-typedef int (*uECC_RNG_Function)(uint8_t* dest, unsigned size);
-
+// uECC_Curve_t / uECC_Curve / uECC_RNG_Function are declared in the
+// forward-declaration block near the top of this file (Arduino prototype
+// generation needs them before the includes).
 static const struct uECC_Curve_t kMcxSecp256k1Curve = { 0 };
 
 static inline uECC_Curve uECC_secp256k1(void) { return &kMcxSecp256k1Curve; }
