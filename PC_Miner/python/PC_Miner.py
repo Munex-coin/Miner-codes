@@ -454,20 +454,25 @@ STUCK_THRESHOLD = 12
 # server limit. Rejected moves count: they consumed a send (window) and bump
 # the backoff (mild for gameplay rejects, double for 429s).
 PACE_BASE_DELAY = 0.07
-PACE_MIN_DELAY = 0.06
+PACE_MIN_DELAY = 0.045
 PACE_MAX_DELAY = 0.6
-PACE_BUDGET = 1000
+PACE_BUDGET = 1050
 PACE_WINDOW_S = 60.0
 PACE_BACKOFF_MAX = 8.0
-PACE_TARGET_RPS = 14.0
+PACE_TARGET_RPS = 17.0
 PACE_WALL_WINDOW = 20
 
 def canonical_json_bytes(value) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":"),
                       ensure_ascii=False, allow_nan=False).encode("utf-8")
 
+_SIGN_KEY_CACHE = {}
 def sign_bytes(priv_hex, message):
-    ec_key = ec.derive_private_key(int(priv_hex, 16), ec.SECP256K1())
+    ec_key = _SIGN_KEY_CACHE.get(priv_hex)
+    if ec_key is None:
+        ec_key = ec.derive_private_key(int(priv_hex, 16), ec.SECP256K1())
+        if len(_SIGN_KEY_CACHE) < 8:
+            _SIGN_KEY_CACHE[priv_hex] = ec_key
     sig = ec_key.sign(message, ec.ECDSA(hashes.SHA256()))
     r, s = decode_dss_signature(sig)
     # MOVE-SIG-LOW-S: the node rejects high-s signatures (BIP-62) on every
@@ -1913,6 +1918,117 @@ def dqn_model_path(miner_id, model_format="json"):
     # device/wallet shared one brain file; each miner gets its own.
     return f"dqn_maze_model_{miner_id}.pt" if model_format == "pt" else f"dqn_maze_model_{miner_id}.json"
 
+# DQN-SAVE-ENOSYS-1: Android terminals / shared-storage (FUSE) filesystems
+# can return Errno 38 (ENOSYS, "Function not implemented") for fsync,
+# rename-over-existing (os.replace), or truncating an existing file with
+# open(path, "w") -- even after hours of successful saves, e.g. when the
+# storage provider changes under the app. The DQN model is only a
+# training cache: a failed save must never stall or spam mining.
+# Strategy: serialize first, write a unique tmp + fsync best-effort +
+# os.replace (atomic on normal filesystems); on any OSError fall back to
+# unlink+rename, then to a direct write of the target. Warn once per
+# failure streak, reset the warning on the next successful save.
+def _fsync_best_effort(f):
+    try:
+        os.fsync(f.fileno())
+    except OSError:
+        pass  # ENOSYS/EINVAL on Android FUSE etc.: durability hint only
+
+
+def _direct_write_bytes(path, data):
+    try:
+        with open(path, "wb") as f:
+            f.write(data)
+            f.flush()
+            _fsync_best_effort(f)
+        return
+    except OSError:
+        pass
+    # Truncate-over-existing unsupported (ENOSYS): remove, then create.
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+    try:
+        with open(path, "wb") as f:
+            f.write(data)
+            f.flush()
+            _fsync_best_effort(f)
+        return
+    except OSError:
+        pass
+    # Last resort: overwrite in place without truncating; pad with
+    # spaces (valid trailing JSON whitespace) if the old file was longer.
+    with open(path, "r+b") as f:
+        f.seek(0, os.SEEK_END)
+        old_len = f.tell()
+        f.seek(0)
+        f.write(data)
+        if old_len > len(data):
+            f.write(b" " * (old_len - len(data)))
+        f.flush()
+        _fsync_best_effort(f)
+
+
+def _write_model_json(path, snap):
+    """Write model JSON; returns 'atomic' or 'direct'. Raises OSError
+    only if every strategy failed."""
+    data = json.dumps(snap).encode("utf-8")
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            _fsync_best_effort(f)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        _direct_write_bytes(path, data)
+        return "direct"
+    last_err = None
+    for attempt in range(3):
+        try:
+            os.replace(tmp, path)
+            return "atomic"
+        except PermissionError as e:
+            # Windows: target briefly held by AV/indexer/sync. Brief
+            # bounded retry (save runs off the move loop).
+            last_err = e
+            if attempt < 2:
+                time.sleep(0.05 * (attempt + 1))
+        except OSError as e:
+            last_err = e
+            break
+    # Rename-over-existing unsupported (ENOSYS on some Android FUSE):
+    # unlink the target, then rename onto the now-absent name.
+    try:
+        os.unlink(path)
+        os.replace(tmp, path)
+        return "atomic"
+    except OSError:
+        pass
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+    _direct_write_bytes(path, data)  # raises if this also fails
+    return "direct"
+
+
+def _model_save_failed(agent, label, e):
+    if not getattr(agent, "_save_warned", False):
+        agent._save_warned = True
+        log(f"{label} save error: {e} (model is a training cache; "
+            f"mining continues, further save errors suppressed until "
+            f"a save succeeds)", "warning", "dqn0")
+
+
+def _model_save_ok(agent):
+    agent._save_warned = False
+
+
 class DQNAgent:
     def __init__(self, state_size=40, action_size=6, hidden_size=64, model_format="json"):
         self.state_size = state_size
@@ -2041,12 +2157,17 @@ class DQNAgent:
                 snap = {"w1": [r[:] for r in self.w1], "b1": self.b1[:],
                         "w2": [r[:] for r in self.w2], "b2": self.b2[:],
                         "epsilon": self.epsilon, "steps": self.steps_done}
-            if self.model_format == "pt":
-                self._save_pt(path, snap)
-            else:
-                self._save_json(path, snap)
+            _sl = getattr(self, "_save_lock", None)
+            if _sl is None:
+                _sl = self._save_lock = threading.Lock()
+            with _sl:
+                if self.model_format == "pt":
+                    self._save_pt(path, snap)
+                else:
+                    self._save_json(path, snap)
+            _model_save_ok(self)
         except (OSError, json.JSONDecodeError, TypeError) as e:
-            log(f"DQN save error: {e}", "warning", "dqn0")
+            _model_save_failed(self, "DQN", e)
 
     def _save_json(self, path, snap=None):
         if snap is None:
@@ -2054,8 +2175,7 @@ class DQNAgent:
                 snap = {"w1": [r[:] for r in self.w1], "b1": self.b1[:],
                         "w2": [r[:] for r in self.w2], "b2": self.b2[:],
                         "epsilon": self.epsilon, "steps": self.steps_done}
-        with open(path, "w") as f:
-            json.dump(snap, f)
+        _write_model_json(path, snap)
 
     def _save_pt(self, path, snap=None):
         try:
@@ -2074,6 +2194,9 @@ class DQNAgent:
                 "steps": snap["steps"],
             }
             torch.save(state, path)
+        except OSError:
+            # e.g. ENOSYS on Android shared storage: fall back to JSON.
+            self._save_json(path[:-3] + ".json" if path.endswith(".pt") else DQN_MODEL_JSON, snap)
         except ImportError:
             self._save_json(path[:-3] + ".json" if path.endswith(".pt") else DQN_MODEL_JSON, snap)
 
@@ -2332,7 +2455,7 @@ class _GhostModel:
 # A wall hit is never free: the node advances the ghost 1 step for the move plus 3 more when the
 # PoW is solved. Plans therefore keep the ghost >= LOOKAHEAD_BUFFER steps behind, so one surprise
 # wall hit (stale/hidden wall) cannot hand it a catch. Extra CPU = more nodes to find such plans.
-EXPERT_METHODS = frozenset(("look", "astar", "goal_reach", "deep_astar"))   # exact-planner moves = demonstrations
+EXPERT_METHODS = frozenset(("look", "astar", "goal_reach", "deep_astar", "smart"))   # exact-planner moves = demonstrations
 LOOKAHEAD_BUFFER = 0      # tested: 5-6 cut catches 22-45% but cost 11-21% more moves per goal (net loss once stale maps are fixed)
 LOOKAHEAD_BUFFER_W = 1.0
 
@@ -2463,6 +2586,429 @@ class PlanFollower:
         nxt = path[0]
         idx = DIR_OFFSET_TO_IDX.get((nxt[0]-current[0], nxt[1]-current[1], nxt[2]-current[2]), -1)
         return (idx, "look") if idx >= 0 else (-1, None)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# SMART-1 — exact R64 ghost-speed planning + cached goal field.
+#
+# The old lookahead modelled the ghost at exactly 1 step/move. Since R64
+# the node ghost averages 1.0 (size<=14) rising to 1.5/2.0/2.5/3.0/4.0
+# steps/move by size (+0.5 veteran), accrued in half-steps per miner move.
+# A plan that is "ghost-safe" at 1.0 can walk straight into a catch at
+# size 15+. SMART-1 plans against the real schedule, worst-case
+# accumulator phase first (the phase is node-side state the miner cannot
+# see, so assume the ghost gets its extra half-step as early as possible).
+#
+# It also stops recomputing A*/BFS fields every move: one BFS distance
+# field from the goal per (maze, goal, known-walls) makes the normal
+# move an O(1) gradient step on a provably shortest path, and the joint
+# (miner, ghost) search only runs when the ghost can actually threaten
+# that path. Ghost steps inside the search use early-exit BFS (stop once
+# the ghost's neighbourhood is resolved) instead of a full field per
+# successor cell, which was the old planner's main cost.
+# ═══════════════════════════════════════════════════════════════════════════
+def _r64_ghost_half_steps(size, growthcount=0):
+    """Node R64 schedule: average ghost steps/move in half-steps."""
+    try:
+        size = int(size)
+    except (TypeError, ValueError):
+        return 2
+    if size <= 14:
+        half = 2
+    elif size <= 19:
+        half = 3
+    elif size <= 26:
+        half = 4
+    elif size <= 35:
+        half = 5
+    elif size <= 45:
+        half = 6
+    else:
+        half = 8
+    try:
+        if int(growthcount or 0) >= 25 and size >= 15:
+            half += 1
+    except (TypeError, ValueError):
+        pass
+    return min(half, 8)
+
+
+def _bfs_field(maze, target, known_walls=None):
+    """Exact BFS distance-to-target for every reachable open cell."""
+    size = len(maze)
+    kw = known_walls or ()
+    f = {tuple(target): 0}
+    q = deque([tuple(target)])
+    while q:
+        cx, cy, cz = q.popleft()
+        d = f[(cx, cy, cz)] + 1
+        for dx, dy, dz in DIR_OFFSETS:
+            n = (cx + dx, cy + dy, cz + dz)
+            if (0 <= n[0] < size and 0 <= n[1] < size and 0 <= n[2] < size
+                    and n not in f and maze[n[2]][n[1]][n[0]] == 0 and n not in kw):
+                f[n] = d
+                q.append(n)
+    return f
+
+
+def _bfs_dist_early(maze, start, target, known_walls=None, limit=None):
+    """BFS distance start->target, stopping as soon as target is found
+    (or the frontier passes `limit`). None when unreachable/too far."""
+    start, target = tuple(start), tuple(target)
+    if start == target:
+        return 0
+    size = len(maze)
+    kw = known_walls or ()
+    seen = {start: 0}
+    q = deque([start])
+    while q:
+        cur = q.popleft()
+        d = seen[cur] + 1
+        if limit is not None and d > limit:
+            return None
+        cx, cy, cz = cur
+        for dx, dy, dz in DIR_OFFSETS:
+            n = (cx + dx, cy + dy, cz + dz)
+            if (0 <= n[0] < size and 0 <= n[1] < size and 0 <= n[2] < size
+                    and n not in seen and maze[n[2]][n[1]][n[0]] == 0 and n not in kw):
+                if n == target:
+                    return d
+                seen[n] = d
+                q.append(n)
+    return None
+
+
+class _FastGhost:
+    """Exact node ghost stepping with early-exit BFS + memoised steps.
+
+    Node rule: advance along a BFS shortest path toward the miner;
+    ties broken by DIR_OFFSETS order (first neighbour one step closer).
+    """
+
+    def __init__(self, maze, known_walls=None):
+        self.maze = maze
+        self.size = len(maze)
+        self.kw = known_walls or ()
+        self._step_cache = {}
+        self._dist_cache = {}
+
+    def dist(self, a, b):
+        a, b = tuple(a), tuple(b)
+        if a == b:
+            return 0
+        key = (a, b) if a <= b else (b, a)
+        d = self._dist_cache.get(key, -1)
+        if d == -1:
+            d = _bfs_dist_early(self.maze, a, b, self.kw)
+            if len(self._dist_cache) < 200000:
+                self._dist_cache[key] = d
+        return d
+
+    def step(self, ghost, target):
+        ghost, target = tuple(ghost), tuple(target)
+        if ghost == target:
+            return ghost
+        key = (ghost, target)
+        hit = self._step_cache.get(key)
+        if hit is not None:
+            return hit
+        # BFS from target until ghost and all its open neighbours are
+        # resolved; that is all the tie-break needs.
+        size, maze, kw = self.size, self.maze, self.kw
+        gx, gy, gz = ghost
+        need = {ghost}
+        for dx, dy, dz in DIR_OFFSETS:
+            n = (gx + dx, gy + dy, gz + dz)
+            if (0 <= n[0] < size and 0 <= n[1] < size and 0 <= n[2] < size
+                    and maze[n[2]][n[1]][n[0]] == 0 and n not in kw):
+                need.add(n)
+        f = {target: 0}
+        q = deque([target])
+        while q and not need.issubset(f):
+            cx, cy, cz = q.popleft()
+            d = f[(cx, cy, cz)] + 1
+            for dx, dy, dz in DIR_OFFSETS:
+                n = (cx + dx, cy + dy, cz + dz)
+                if (0 <= n[0] < size and 0 <= n[1] < size and 0 <= n[2] < size
+                        and n not in f and maze[n[2]][n[1]][n[0]] == 0 and n not in kw):
+                    f[n] = d
+                    q.append(n)
+        d = f.get(ghost)
+        nxt = ghost
+        if d:
+            for dx, dy, dz in DIR_OFFSETS:
+                n = (gx + dx, gy + dy, gz + dz)
+                if f.get(n) == d - 1:
+                    nxt = n
+                    break
+        if len(self._step_cache) < 200000:
+            self._step_cache[key] = nxt
+        return nxt
+
+    def advance(self, ghost, target, steps):
+        """Ghost after `steps` steps chasing target; also returns the
+        list of cells it passed through (catch check)."""
+        g = tuple(ghost)
+        path = []
+        for _ in range(int(steps)):
+            if g == tuple(target):
+                break
+            g = self.step(g, target)
+            path.append(g)
+            if g == tuple(target):
+                break
+        return g, path
+
+
+def smart_lookahead(maze, start, goal, ghost, half_steps, goal_field,
+                    known_walls=None, forbidden=None,
+                    max_nodes=20000, max_seconds=0.15):
+    """Joint (miner, ghost, accumulator) A* against the real R64 ghost
+    speed. Worst-case accumulator phase (acc=1) at the root. Returns
+    (path, states) or (None, None). states[i]=(miner,ghost) after i moves."""
+    size = len(maze)
+    start, goal, ghost = tuple(start), tuple(goal), tuple(ghost)
+    if start == goal:
+        return None, None
+    kw = known_walls or ()
+    fb = forbidden or ()
+    fg = _FastGhost(maze, kw)
+    hf = goal_field
+    if start not in hf:
+        return None, None
+    s0 = (start, ghost, 1)
+    heap = [(hf[start], 0, 0, s0)]
+    best = {s0: 0}
+    came = {}
+    tick = 0
+    expanded = 0
+    t_end = time.perf_counter() + max_seconds
+    while heap:
+        _, cost, _, state = heapq.heappop(heap)
+        if cost > best.get(state, 1 << 30):
+            continue
+        expanded += 1
+        if expanded > max_nodes:
+            break
+        if (expanded & 31) == 0 and time.perf_counter() > t_end:
+            break
+        pos, gpos, acc = state
+        prev = came[state][0][0] if state in came else None
+        steps = (acc + half_steps) // 2
+        nacc = (acc + half_steps) % 2
+        cx, cy, cz = pos
+        for dx, dy, dz in DIR_OFFSETS:
+            n = (cx + dx, cy + dy, cz + dz)
+            nx, ny, nz = n
+            if not (0 <= nx < size and 0 <= ny < size and 0 <= nz < size):
+                continue
+            if maze[nz][ny][nx] == 1 or n in kw or n not in hf:
+                continue
+            if n == goal:                       # node checks the goal first
+                states = [(n, gpos)]
+                cur = state
+                while True:
+                    states.append((cur[0], cur[1]))
+                    if cur not in came:
+                        break
+                    cur = came[cur][0]
+                states.reverse()
+                return [s[0] for s in states[1:]], states
+            if n == gpos:
+                continue                        # walked into the ghost
+            if time.perf_counter() > t_end:
+                return None, None
+            ng, adv = fg.advance(gpos, n, steps)
+            if n in adv:
+                continue                        # ghost catches us this move
+            ns = (n, ng, nacc)
+            nc = cost + 1 + (6 if n in fb else 0) + (2 if n == prev else 0)
+            if nc < best.get(ns, 1 << 30):
+                best[ns] = nc
+                came[ns] = (state,)
+                tick += 1
+                heapq.heappush(heap, (nc + hf[n], nc, tick, ns))
+    return None, None
+
+
+class SmartPlanner:
+    """Cached-field shortest path + exact-ghost lookahead when threatened
+    + survival move when no safe route exists. One instance per miner."""
+
+    def __init__(self):
+        self._maze_ref = None
+        self._goal = None
+        self._kw_key = None
+        self._field = None
+        self._fg = None
+        self._plan_states = []
+        self._plan_goal = None
+        self._plan_i = 0
+        self.replans = 0
+        self.reused = 0
+        self.gradient = 0
+        self.survival = 0
+        self._move_no = 0
+        self._no_plan_until = -1
+
+    def invalidate(self):
+        self._plan_states, self._plan_goal, self._plan_i = [], None, 0
+
+    def clear_cache(self):
+        """Maze cells mutated in place (seals opened/closed): drop field."""
+        self.invalidate()
+        self._maze_ref = None
+        self._field = None
+        self._fg = None
+
+    def _ensure_field(self, maze, goal, known_walls):
+        kw_key = frozenset(known_walls) if known_walls else frozenset()
+        if (self._maze_ref is not maze or self._goal != tuple(goal)
+                or self._kw_key != kw_key):
+            self._maze_ref = maze
+            self._goal = tuple(goal)
+            self._kw_key = kw_key
+            self._field = _bfs_field(maze, goal, kw_key)
+            self._fg = _FastGhost(maze, kw_key)
+            self.invalidate()
+        return self._field
+
+    def goal_distance(self, maze, current, goal, known_walls=None):
+        f = self._ensure_field(maze, goal, known_walls)
+        return f.get(tuple(current))
+
+    def next_move(self, maze, current, goal, ghost, size, growthcount=0,
+                  known_walls=None, forbidden=None, intensity=0.5):
+        """-> (dir_idx, tag); (-1, None) means caller falls back."""
+        if not maze or not current or not goal:
+            return -1, None
+        current, goal = tuple(current), tuple(goal)
+        if current == goal:
+            return -1, None
+        self._move_no += 1
+        kw = known_walls or ()
+        fb = forbidden or ()
+        if goal in fb:
+            return -1, None            # capped/sealed goal: classic chain owns it
+        field = self._ensure_field(maze, goal, kw)
+        d_cur = field.get(current)
+        if d_cur is None:
+            return -1, None            # unreachable in local map
+        half = _r64_ghost_half_steps(size, growthcount)
+        ghost = tuple(ghost) if ghost and size > 5 else None
+
+        # Follow a committed plan while reality is at least as safe as
+        # predicted (same miner cell, ghost no closer than predicted).
+        if ghost and self._plan_goal == goal and self._plan_states:
+            for j in range(self._plan_i, min(self._plan_i + 3, len(self._plan_states) - 1)):
+                ppos, pghost = self._plan_states[j]
+                if ppos != current:
+                    continue
+                pred_d = self._fg.dist(pghost, current)
+                real_d = self._fg.dist(ghost, current)
+                nxt = self._plan_states[j + 1][0]
+                if (real_d is not None and pred_d is not None and real_d >= pred_d
+                        and maze[nxt[2]][nxt[1]][nxt[0]] == 0 and nxt not in kw
+                        and (nxt not in fb or nxt == goal)):
+                    idx = DIR_OFFSET_TO_IDX.get(
+                        (nxt[0] - current[0], nxt[1] - current[1], nxt[2] - current[2]), -1)
+                    if idx >= 0:
+                        self._plan_i = j + 1
+                        self.reused += 1
+                        return idx, "smart"
+                break
+            self.invalidate()
+
+        # Is the ghost a real threat to the shortest path? Compare its
+        # BFS distance to us against how fast it closes (half/2 per move).
+        threatened = False
+        ghost_d = None
+        if ghost:
+            ghost_d = self._fg.dist(ghost, current)
+            if ghost_d is None:
+                ghost_d = 10 ** 9
+            # Ghost reaches our neighbourhood before we can finish when
+            # it is within closing range of the remaining path.
+            reach = 8 + (half - 2) * 2
+            threatened = ghost_d <= reach
+
+        if threatened and self._move_no < self._no_plan_until and ghost_d > 5:
+            threatened = False   # recent search found no safe route; do not re-burn budget every move
+        if threatened:
+            inten = min(max(float(intensity or 0.0), 0.0), 1.0)
+            path, states = smart_lookahead(
+                maze, current, goal, ghost, half, field, kw, fb,
+                max_nodes=int(4000 + 26000 * inten),
+                max_seconds=0.05 + 0.13 * inten)
+            if path:
+                self._plan_states, self._plan_goal, self._plan_i = states, goal, 1
+                self.replans += 1
+                nxt = path[0]
+                idx = DIR_OFFSET_TO_IDX.get(
+                    (nxt[0] - current[0], nxt[1] - current[1], nxt[2] - current[2]), -1)
+                if idx >= 0:
+                    return idx, "smart"
+            self._no_plan_until = self._move_no + 8
+            if ghost_d > (1 + half) // 2 + 2:
+                threatened = False   # not imminent: keep goal progress on shortest path
+            else:
+              # No ghost-safe route in budget: survival move — maximise
+              # ghost distance after its real advance, then goal progress.
+              # Never step somewhere the ghost catches us this move if any
+              # alternative exists.
+              steps = (1 + half) // 2
+              best_idx, best_key = -1, None
+              cx, cy, cz = current
+              for idx, (dx, dy, dz) in enumerate(DIR_OFFSETS):
+                  n = (cx + dx, cy + dy, cz + dz)
+                  if not (0 <= n[0] < size and 0 <= n[1] < size and 0 <= n[2] < size):
+                      continue
+                  if maze[n[2]][n[1]][n[0]] == 1 or n in kw:
+                      continue
+                  if n == goal:
+                      return idx, "smart"
+                  if n == ghost:
+                      continue
+                  ng, adv = self._fg.advance(ghost, n, steps)
+                  caught = n in adv
+                  gd_after = self._fg.dist(ng, n)
+                  if gd_after is None:
+                      gd_after = 999
+                  key = (0 if caught else 1, gd_after,
+                         -(field.get(n, 9999)), 0 if n in fb else 1)
+                  if best_key is None or key > best_key:
+                      best_key, best_idx = key, idx
+              if best_idx >= 0:
+                  self.survival += 1
+                  return best_idx, "smart_survival"
+              return -1, None
+
+        # Calm: shortest-path gradient step. Among equally short next
+        # cells prefer the one farthest from the ghost (free safety,
+        # zero extra moves) and avoid forbidden cells.
+        best_idx, best_key = -1, None
+        cx, cy, cz = current
+        for idx, (dx, dy, dz) in enumerate(DIR_OFFSETS):
+            n = (cx + dx, cy + dy, cz + dz)
+            if not (0 <= n[0] < size and 0 <= n[1] < size and 0 <= n[2] < size):
+                continue
+            if maze[n[2]][n[1]][n[0]] == 1 or n in kw:
+                continue
+            dn = field.get(n)
+            if dn is None or dn != d_cur - 1:
+                continue
+            if n in fb and n != goal:
+                continue
+            gd = (abs(n[0] - ghost[0]) + abs(n[1] - ghost[1]) + abs(n[2] - ghost[2])
+                  if ghost else 0)
+            key = (gd, -idx)
+            if best_key is None or key > best_key:
+                best_key, best_idx = key, idx
+        if best_idx >= 0:
+            self.gradient += 1
+            return best_idx, "smart"
+        return -1, None
+
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -2953,7 +3499,7 @@ class D3QNAgent:
                         "epsilon": self.epsilon, "steps": self.steps_done,
                         "p": {k: v.tolist() for k, v in self.p.items()}}
         except (TypeError, ValueError) as e:
-            log(f"D3QN save error: {e}", "warning", "dqn0")
+            _model_save_failed(self, "D3QN", e)
             return
         # R48 FIX 7: the old code wrote every save to one shared
         # "<path>.tmp" with no save lock and a single os.replace.
@@ -2965,40 +3511,12 @@ class D3QNAgent:
         save_lock = getattr(self, "_save_lock", None)
         if save_lock is None:
             save_lock = self._save_lock = threading.Lock()
-        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
         with save_lock:
             try:
-                with open(tmp, "w") as f:
-                    json.dump(snap, f)
-                    f.flush()
-                    os.fsync(f.fileno())
+                _write_model_json(path, snap)
+                _model_save_ok(self)
             except (OSError, TypeError, ValueError) as e:
-                log(f"D3QN save error: {e}", "warning", "dqn0")
-                return
-            for _attempt in range(5):
-                try:
-                    os.replace(tmp, path)
-                    return
-                except PermissionError as e:
-                    # WinError 5 / 32: target briefly held by an
-                    # AV scan, indexer, cloud sync, or another
-                    # process - back off and retry.
-                    _err = e
-                    if _attempt < 4:
-                        time.sleep(0.1 * (2 ** _attempt))
-                except OSError as e:
-                    _err = e
-                    break
-            # Target still locked: never drop the save - keep the
-            # complete snapshot under a versioned name next to
-            # the model. Restore by renaming it over the model
-            # while the miner is stopped.
-            fallback = f"{path}.{int(time.time())}.json"
-            try:
-                os.replace(tmp, fallback)
-                log(f"D3QN save: target locked, saved versioned copy {fallback}", "warning", "dqn0")
-            except OSError as e:
-                log(f"D3QN save error: {e}", "warning", "dqn0")
+                _model_save_failed(self, "D3QN", e)
 
     def load(self, path=None):
         path = path or D3QN_MODEL_JSON
@@ -3142,6 +3660,7 @@ class PCMiner:
         self._last_logged_block = None
         self._pos_history = deque(maxlen=8)
         self._plan = PlanFollower()      # LOOKAHEAD-1
+        self._smart = SmartPlanner()     # SMART-1
         self._osc_events = deque(maxlen=8)   # MAPFIX-1
         # SEAL-1: the node REPORTS sealed/opened walls but (per its process_move) validates moves and
         # steers the ghost on the static maze. Mode is learned by one probe: None=unknown,
@@ -4439,7 +4958,9 @@ class PCMiner:
                     continue
                 method = "anti_oscillation_random"
             else:
-                dir_idx, method = self._lookahead_move(known, forbidden_positions)
+                dir_idx, method = self._smart_move(known, forbidden_positions)
+                if dir_idx == -1:
+                    dir_idx, method = self._lookahead_move(known, forbidden_positions)
                 if dir_idx == -1:
                     dir_idx, method = hybrid_move(
                         self.maze, self.current, self.goal, self.ghost,
@@ -4918,7 +5439,7 @@ class PCMiner:
                 log(f"Move error: {e}", "error", "pog0")
                 self.pow_pending = False
 
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0)
 
         self.dqn.save(self._dqn_model_path())
 
@@ -4933,6 +5454,10 @@ class PCMiner:
 
     def _strip_seals(self):
         """Keep the map equal to the maze the node really enforces."""
+        try:
+            self._smart.clear_cache()
+        except Exception:
+            pass
         if not self.maze or not self._maze_consistent():
             return
         if self._seal_mode == "enforced":
@@ -4995,6 +5520,12 @@ class PCMiner:
             g, s = tuple(self.goal), tuple(self.current)
             if m[g[2]][g[1]][g[0]] == 1:
                 return True
+            # SMART-1: cached goal field answers this in O(1) after the
+            # first BFS of the round instead of a flood-fill every 4 steps.
+            try:
+                return self._smart.goal_distance(m, s, g, kw) is None
+            except Exception:
+                pass
             seen = {s}
             q = deque([s])
             while q:
@@ -5050,12 +5581,30 @@ class PCMiner:
         self.local_walls.clear()
         self._pos_history.clear()
         self._visited_recent.clear()
-        self._plan.invalidate()
+        self._plan.invalidate(); self._smart.invalidate()
         self._random_move_cooldown = 0
         self._oscillation_detected = 0
         self._same_pos_count = 0
         await self._request_state_sync_wait()
         return True
+
+    def _smart_move(self, known, forbidden):
+        """SMART-1: cached-field shortest path + exact R64 ghost-speed
+        lookahead. Returns (-1, None) to fall back to the classic chain."""
+        try:
+            if not self.maze or not self.current or not self.goal or self.current == self.goal:
+                return -1, None
+            inten = min(max(float(getattr(self, "_cpu_intensity", 0.5)), 0.0), 1.0)
+            return self._smart.next_move(
+                self.maze, self.current, self.goal, self.ghost, self.size,
+                getattr(self, "growthcount", 0), known, forbidden, inten)
+        except Exception as e:
+            log(f"Smart planner failed ({type(e).__name__}: {e}) — classic planner", "warning", "pog0")
+            try:
+                self._smart.invalidate()
+            except Exception:
+                pass
+            return -1, None
 
     def _lookahead_move(self, known, forbidden):
         """LOOKAHEAD-1: when the ghost is close, plan against an exact model of
@@ -5067,7 +5616,7 @@ class PCMiner:
         try:
             if (not self.ghost or self.size <= 5 or not self.maze or not self.current
                     or not self.goal or self.current == self.goal):
-                self._plan.invalidate()
+                self._plan.invalidate(); self._smart.invalidate()
                 return -1, None
             gd = (abs(self.current[0] - self.ghost[0]) + abs(self.current[1] - self.ghost[1])
                   + abs(self.current[2] - self.ghost[2]))
@@ -5081,13 +5630,13 @@ class PCMiner:
         except Exception as e:
             log(f"Lookahead failed ({type(e).__name__}: {e}) — classic planner", "warning", "pog0")
             try:
-                self._plan.invalidate()
+                self._plan.invalidate(); self._smart.invalidate()
             except Exception:
                 pass
             return -1, None
 
     def _reset_state(self):
-        self._plan.invalidate()
+        self._plan.invalidate(); self._smart.invalidate()
         self.sealed_cells = set()
         self._probe_cell = None
         self.local_walls.clear()
@@ -5773,7 +6322,8 @@ class PCMiner:
 def _normalize_node_input(raw):
     """Normalize a typed node answer for the startup prompt.
 
-    Returns (kind, value): kind is "keep" (blank), "auto" (clear the
+    Returns (kind, value): kind is "keep" (blank), "default" (d/D, use
+    the seed node 62.83.173.198), "auto" (clear the
     saved node, back to the node_list.py fallback), "url" (value is the
     ws/wss URL to save), or "invalid" (value is a plain error message).
     Accepts a bare IP/host (ws://<host>:8080/ws), host:port
@@ -5782,6 +6332,8 @@ def _normalize_node_input(raw):
     s = (raw or "").strip()
     if not s:
         return "keep", None
+    if s.lower() == "d":
+        return "default", FALLBACK_NODE
     if s.lower() == "auto":
         return "auto", None
     if any(ch.isspace() for ch in s):
@@ -5868,7 +6420,8 @@ def _prompt_node_url(settings):
 
     Blank keeps the current saved node (or the node_list.py fallback
     when none is saved). A typed IP/host/URL is saved as node_url.
-    Typing "auto" clears the saved node and returns to the
+    Typing "d" uses the default seed node 62.83.173.198. Typing
+    "auto" clears the saved node and returns to the
     node_list.py fallback (seed node by default).
     Non-TTY stdin (pipes, automation) never prompts and never stalls."""
     try:
@@ -5882,16 +6435,21 @@ def _prompt_node_url(settings):
     print(f"  Current: {_c(CYN, shown)}{RST}")
     print("  Press Enter to keep it, type a node IP/host/URL to change it")
     print("  (example: 216.82.17.91  or  ws://216.82.17.91:8080/ws  or a wss:// tunnel link),")
+    print("  [input d = default seed node 62.83.173.198]")
     print("  or type auto to clear the saved node and use the node_list.py fallback.")
     while True:
         try:
-            ans = input(f"{_c(CYN, 'Node IP/host/URL [Enter = keep current]: ')}{RST}")
+            ans = input(f"{_c(CYN, 'Node IP/host/URL [d = default seed 62.83.173.198, Enter = keep current]: ')}{RST}")
         except (EOFError, KeyboardInterrupt):
             print(f"  Keeping current node: {_c(CYN, shown)}{RST}")
             return
         kind, value = _normalize_node_input(ans)
         if kind == "keep":
             print(f"  Keeping current node: {_c(CYN, shown)}{RST}")
+            return
+        if kind == "default":
+            _save_node_url(settings, value)
+            print(f"  Using default seed node: {_c(CYN, value)}{RST} (saved for next time)")
             return
         if kind == "auto":
             _save_node_url(settings, "")
@@ -5902,7 +6460,7 @@ def _prompt_node_url(settings):
             print(f"  Using node: {_c(CYN, value)}{RST} (saved for next time)")
             return
         print(f"{_c(RED, '  Not a valid node: ' + value + '.')}{RST} "
-              f"Try an IP like 216.82.17.91, a ws:// or wss:// URL, auto, or Enter to keep current.")
+              f"Try an IP like 216.82.17.91, a ws:// or wss:// URL, d for default seed 62.83.173.198, auto, or Enter to keep current.")
 
 async def main():
     parser = argparse.ArgumentParser(description="PC Miner — Official MCX PoG Miner")
