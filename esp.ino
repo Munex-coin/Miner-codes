@@ -1,4 +1,11 @@
 // ======= esp.ino — self-drawing maze build =======
+// NTP FIX (2026-12-19): NEVER register with an unsynced clock. The node
+// rejects register timestamps >120 s off as "Invalid signature or banned",
+// so registering with a tiny unsynced ts looped FAILED/banned forever.
+// Now: WS begin waits for sane NTP time (epoch > 2024-01-01), NTP retries
+// rotate server sets every 30 s with the watchdog fed by loop(), and
+// sendRegister() itself refuses an insane timestamp. LittleFS mount
+// failure is nonfatal (learner-only, mining unaffected, never formatted).
 // Self-drawing mazes (like PC/web miner): on maze_init / maze_state /
 // catch ack the miner sends miner_drawing, generates the maze locally
 // from the node-sent seed_hex (exact node generation port below),
@@ -18,8 +25,8 @@
 //     oversize wait path.
 //  2. Node choice: MCX_NODE_HOST only (seed IP by default, manual
 //     IP/host in config). No automatic node discovery.
-//  3. NTP no longer gates registration: on WS connect the miner registers
-//     anyway; a wrong clock is rejected by the node (registration_failed).
+//  3. (Superseded 2026-12-19, see NTP FIX above) NTP gates registration:
+//     an unsynced clock is rejected by the node, so wait for sane time.
 //  4. Maze-state timeout 10 s -> 120 s (node cold generation up to 120 s);
 //     no duplicate get_maze_state while one is outstanding.
 //  5. wall_hit no longer adopts movenonce (it carries the ATTEMPTED nonce).
@@ -97,7 +104,9 @@
 #define MAZE_WAIT_TIMEOUT_MS          90000
 #define UPTIME_PING_INTERVAL_MS       10000
 #define BALANCE_POLL_MS               30000
-#define NTP_MAX_WAIT_MS               180000
+#define NTP_SANE_EPOCH                1704067200LL  // 2024-01-01 UTC; register ts must exceed this
+#define NTP_RETRY_MS                  30000         // rotate NTP server set this often while unsynced
+#define NTP_STATUS_LOG_MS             10000         // waiting-for-NTP serial status cadence
 #define MIN_FREE_HEAP                 40000
 #define MAX_MEM_CHALLENGE_BYTES       (64u * 1024u * 1024u)
 #define MAX_CONSECUTIVE_FAILS         5
@@ -2915,9 +2924,32 @@ static uint8_t  gRegFailStreak = 0;
 static bool     gConnectedSinceBegin = false; // any CONNECTED since last begin()
 static uint32_t gWsBeginMs = 0;         // millis() of the current begin()
 static uint32_t gLastRepickMs = 0;      // millis() of the last re-pick
-static bool     gNtpOk = false;
-static bool     gNtpDead = false;   // NTP unreachable: proceed without time sync (see ntpWatchdog)
+static bool     gNtpOk = false;          // clock sane (epoch > NTP_SANE_EPOCH)
+static bool     gRegisterPending = false; // WS up but register held for NTP sync
 static uint32_t gNtpWaitStartMs = 0;
+static uint32_t gNtpLastTryMs = 0;       // last configTime() (re)start
+static uint32_t gNtpLastLogMs = 0;
+static uint8_t  gNtpServerSet = 0;
+
+// Sane-clock check used by every registration path. The node rejects a
+// register timestamp more than 120 s from its own clock, so an unsynced
+// ESP clock (ts near 0) can never register — do not even try.
+static bool ntpSane() { return (int64_t)time(nullptr) > NTP_SANE_EPOCH; }
+
+// (Re)start SNTP with the next server set. Called on WiFi-up and every
+// NTP_RETRY_MS while unsynced; non-blocking, loop() keeps feeding the WDT.
+static void ntpStart() {
+  static const char* sets[3][3] = {
+    {"pool.ntp.org", "time.google.com", "time.cloudflare.com"},
+    {"0.pool.ntp.org", "time.windows.com", "time.apple.com"},
+    {"asia.pool.ntp.org", "ntp.aliyun.com", "time.nist.gov"},
+  };
+  const char** srv = sets[gNtpServerSet % 3];
+  configTime(0, 0, srv[0], srv[1], srv[2]);
+  gNtpLastTryMs = millis();
+  logf_("NTP", "sync attempt via %s / %s / %s", srv[0], srv[1], srv[2]);
+  gNtpServerSet++;
+}
 static bool     gMazeTooBig = false;
 static uint32_t gLocalGenOk = 0, gLocalGenMismatch = 0, gLocalGenFail = 0; // latest maze exceeds MAX_MAZE_DIM: wait loudly, do not reconnect-spin
 static bool     gMazeAskDone = false;
@@ -3384,9 +3416,17 @@ static bool llmInit() {
   tokLen = MCX_TOKENIZER_IMAGE_LEN;
 #endif
 
-  if ((!modelBase || !tokBase) && LittleFS.begin(false)) {
+  bool fsMounted = false;
+  if (!modelBase || !tokBase) {
     // Never format LittleFS automatically: that could erase model/tokenizer
-    // assets after a transient mount error. Mount failures degrade to learner-only mode.
+    // assets after a transient mount error. A mount failure (e.g. no
+    // LittleFS partition in the selected board scheme) is NONFATAL:
+    // learner-only mode, mining unaffected.
+    fsMounted = LittleFS.begin(false);
+    if (!fsMounted)
+      logf_("LLM", "LittleFS not mounted - learner only, mining unaffected (not formatting)");
+  }
+  if ((!modelBase || !tokBase) && fsMounted) {
     if (!modelBase) {
       File f = LittleFS.open(AI_MODEL_FS_PATH, "r");
       if (f) {
@@ -3579,8 +3619,17 @@ static bool wsSend(const char* json, size_t len) {
 }
 
 static void sendRegister() {
-  char authMsg[128];
   int64_t ts = (int64_t)time(nullptr);
+  if (ts <= NTP_SANE_EPOCH) {
+    // Hard gate: registering now only earns "Invalid signature or banned"
+    // from the node. Hold until ntpWatchdog sees a sane clock.
+    gRegisterPending = true;
+    logf_("REG", "register held: clock not synced yet (ts=%lld) - waiting for NTP",
+          (long long)ts);
+    return;
+  }
+  gRegisterPending = false;
+  char authMsg[128];
   snprintf(authMsg, sizeof(authMsg), "%s%s%lld", gMinerId, gWallet, (long long)ts);
   char sig[129];
   if (!mcxSign((const uint8_t*)authMsg, strlen(authMsg), sig)) {
@@ -3786,12 +3835,12 @@ static void wsBeginCurrent() {
 
 // Called when WiFi is up. Begins the client once on the configured
 // node (MCX_NODE_HOST, seed IP by default); the library's own redial
-// owns reconnects. NTP must NOT delay this: it never gated the TCP
-// client, and it no longer gates REGISTER either — a dead NTP path can
-// never leave the client permanently uninitialized.
+// owns reconnects. Begin waits for sane NTP time: connecting earlier
+// only produced register attempts the node rejects for a bad clock.
 static void wsEnsureBegun() {
   if (gWsBegun) return;
   if (WiFi.status() != WL_CONNECTED) return;
+  if (!ntpSane()) return;  // ntpWatchdog logs the wait + retries servers
   pickConfiguredNode();
   logf_("WS", "using configured node %s:%d", gNodeHost, (int)gNodePort);
   wsBeginCurrent();
@@ -4928,15 +4977,11 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
       gLastFrameMs = millis();
       gMazeAskDone = false;
       logf_("WS", "connected to %s:%d", gNodeHost, (int)gNodePort);
-      // No NTP gate on register: a slow or blocked NTP path used to loop
-      // connect/disconnect here for up to 180 s (and never register at all
-      // where UDP 123 is blocked). Register anyway; if the clock is
-      // actually off, the node answers registration_failed, which is
-      // already handled. NTP still runs in the background (ntpWatchdog).
-      if (!gNtpOk && !gNtpDead) {
-        logf_("WS", "NTP not synced yet - registering anyway (node rejects if clock is off)");
-      }
-      if (gNtpDead) logf_("WS", "WARNING: registering with unsynced clock (no NTP) - node may reject timestamp");
+      gRegisterSentMs = 0;
+      // sendRegister() hard-gates on a sane clock; if NTP somehow is not
+      // synced yet it holds the register (gRegisterPending) and
+      // ntpWatchdog sends it the moment time is sane. Never register
+      // with a tiny ts: the node calls that "Invalid signature or banned".
       sendRegister();
       break;
     }
@@ -4944,6 +4989,8 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
       bool wasUp = gWsUp;
       gWsUp = false;
       gRegistered = false;
+      gRegisterPending = false;
+      gRegisterSentMs = 0;
       gHasMaze = false;
       gHasGhost = false;
       gAwait = AWAIT_NONE;
@@ -5093,7 +5140,7 @@ static void wsWatchdog(uint32_t now) {
       lastDownLog = now;
       logf_("WS", "link down, library retrying %s:%d/ws (wifi %s, ntp %s)...",
             gNodeHost, (int)gNodePort,
-            WiFi.localIP().toString().c_str(), gNtpOk ? "ok" : (gNtpDead ? "dead" : "wait"));
+            WiFi.localIP().toString().c_str(), gNtpOk ? "ok" : "wait");
     }
   }
 
@@ -5135,25 +5182,29 @@ static void heapWatchdog(uint32_t now) {
 }
 
 static void ntpWatchdog(uint32_t now) {
-  time_t t = time(nullptr);
-  if (t > 1600000000) {
-    if (!gNtpOk) logf_("NTP", "synced: %lld", (long long)t);
+  if (ntpSane()) {
+    if (!gNtpOk) logf_("NTP", "synced: %lld", (long long)time(nullptr));
     gNtpOk = true;
+    if (gRegisterPending && gWsUp && !gRegistered) {
+      logf_("NTP", "clock sane - sending held register");
+      sendRegister();
+    }
     return;
   }
+  gNtpOk = false;
+  if (WiFi.status() != WL_CONNECTED) return;  // SNTP needs the link up
   if (gNtpWaitStartMs == 0) gNtpWaitStartMs = now;
-  if ((now - gNtpWaitStartMs) > NTP_MAX_WAIT_MS) {
-    // ISOLATED-LAN: no NTP reachable (offline LAN). Rebooting here used to
-    // loop forever; instead proceed WITHOUT time sync and say so loudly.
-    // Registration needs +/-120s-accurate time, so expect the node to
-    // reject registration until the clock is fixed — but transport,
-    // handshake and diagnostics below now work and show the real stage.
-    if (!gNtpDead) {
-      gNtpDead = true;
-      logf_("NTP", "no sync after %lums - proceeding WITHOUT time sync "
-            "(registration needs valid time; fix NTP for mining)",
-            (unsigned long)NTP_MAX_WAIT_MS);
-    }
+  // Rotate server sets until one answers. Non-blocking: loop() feeds the
+  // task watchdog every iteration, so waiting here can never stall mining
+  // state or trip the WDT. Registration simply does not happen until the
+  // clock is sane — no banned loop, however long NTP takes.
+  if (gNtpLastTryMs == 0 || (now - gNtpLastTryMs) >= NTP_RETRY_MS) ntpStart();
+  if ((now - gNtpLastLogMs) >= NTP_STATUS_LOG_MS) {
+    gNtpLastLogMs = now;
+    logf_("NTP", "waiting for time sync (epoch=%lld, waited %lus) - "
+                 "not registering until clock is sane; check UDP 123 / router NTP",
+          (long long)time(nullptr),
+          (unsigned long)((now - gNtpWaitStartMs) / 1000));
   }
 }
 // ======= DEFERRED HEAVY WORK (time-sliced) =======
@@ -5432,7 +5483,7 @@ void setup() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   logf_("WIFI", "connecting to %s ...", WIFI_SSID);
 
-  configTime(0, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
+  ntpStart();  // SNTP armed now; ntpWatchdog retries/rotates once WiFi is up
   gNtpWaitStartMs = millis();
   gPhase = PH_WIFI;
 
@@ -5448,8 +5499,8 @@ void setup() {
   // (silence/register/maze/await timeouts) via doReconnect()->disconnect().
   webSocket.setReconnectInterval(WS_RECONNECT_MIN_MS);
   // initial begin happens once in wsEnsureBegun as soon as WiFi is up
-  // (NTP gates nothing: registration proceeds without sync and the node
-  // rejects a wrong clock with registration_failed)
+  // AND the NTP clock is sane (registration with a bad clock is rejected
+  // by the node as "Invalid signature or banned")
 
   logf_("BOOT", "setup complete");
 }
@@ -5462,9 +5513,9 @@ void loop() {
   if (gPhase == PH_WIFI && WiFi.status() == WL_CONNECTED) {
     gPhase = PH_NTP;
     logf_("PHASE", "wifi up -> waiting for NTP");
-  } else if (gPhase == PH_NTP && (gNtpOk || gNtpDead)) {
+  } else if (gPhase == PH_NTP && gNtpOk) {
     gPhase = PH_WS;
-    logf_("PHASE", "ntp ok -> websocket connecting");
+    logf_("PHASE", "ntp synced -> websocket connecting");
   }
 
   wifiWatchdog(now);
