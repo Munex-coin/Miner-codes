@@ -3,16 +3,9 @@
 #define WIFI_SSID              "YOUR WIFI SSID"
 #define WIFI_PASSWORD          "YOUR WIFI PASSWORD"
 
-// Node host/port (seed fallback; registry auto-connect picks first).
+// Node host/port (seed default).
 #define MCX_NODE_HOST          "62.83.173.198"
 #define MCX_NODE_PORT          8080
-#define MCX_REGISTRY_HOST      "munex-registry.munex.workers.dev"
-#define MCX_REGISTRY_PORT      443
-#define MCX_REGISTRY_PATH      "/nodes"
-#define REGISTRY_MAX_ENDPOINTS 8
-#define REGISTRY_FETCH_MS      12000
-#define REGISTRY_REFETCH_MIN_MS 60000
-#define WS_FAILOVER_MS         25000
 
 // Wallet key: leave "" to generate on-device, or paste 64-hex key. Never share it.
 #define MCX_PRIVKEY_HEX        ""
@@ -103,21 +96,9 @@ class JsonArrayConst;
 class JsonObjectConst;
 class DeserializationError;
 class WebSocketsClient;
-struct McxEndpoint;
 
 #if !__has_include(<mbedtls/sha256.h>)
 #define MCX_OWN_MBEDTLS_LEGACY 1
-#define mbedtls_sha256_context McxSha256Context
-#define mbedtls_sha256_init mcxSha256Init
-#define mbedtls_sha256_free mcxSha256Free
-#define mbedtls_sha256_starts_ret mcxSha256StartsRet
-#define mbedtls_sha256_update_ret mcxSha256UpdateRet
-#define mbedtls_sha256_finish_ret mcxSha256FinishRet
-#define mbedtls_sha256_starts mcxSha256Starts
-#define mbedtls_sha256_update mcxSha256Update
-#define mbedtls_sha256_finish mcxSha256Finish
-#define mbedtls_sha1_ret mcxSha1Ret
-#define mbedtls_sha1 mcxSha1Raw
 typedef struct {
   uint32_t state[8];
   uint64_t total_len;
@@ -565,40 +546,12 @@ static bool mcxSha1(const uint8_t* data, size_t len, uint8_t out[20]) {
 #endif
 }
 
-#if defined(MCX_OWN_MBEDTLS_LEGACY)
-#undef mbedtls_sha256_context
-#undef mbedtls_sha256_init
-#undef mbedtls_sha256_free
-#undef mbedtls_sha256_starts_ret
-#undef mbedtls_sha256_update_ret
-#undef mbedtls_sha256_finish_ret
-#undef mbedtls_sha256_starts
-#undef mbedtls_sha256_update
-#undef mbedtls_sha256_finish
-#undef mbedtls_sha1_ret
-#undef mbedtls_sha1
-#endif
-#include <WiFiClientSecure.h>
-#if defined(MCX_OWN_MBEDTLS_LEGACY)
-#define mbedtls_sha256_context McxSha256Context
-#define mbedtls_sha256_init mcxSha256Init
-#define mbedtls_sha256_free mcxSha256Free
-#define mbedtls_sha256_starts_ret mcxSha256StartsRet
-#define mbedtls_sha256_update_ret mcxSha256UpdateRet
-#define mbedtls_sha256_finish_ret mcxSha256FinishRet
-#define mbedtls_sha256_starts mcxSha256Starts
-#define mbedtls_sha256_update mcxSha256Update
-#define mbedtls_sha256_finish mcxSha256Finish
-#define mbedtls_sha1_ret mcxSha1Ret
-#define mbedtls_sha1 mcxSha1Raw
-#endif
-
 class WebSocketsClient {
  public:
   typedef void (*WsEventCb)(WStype_t type, uint8_t* payload, size_t len);
 
   WebSocketsClient()
-    : _cb(NULL), _reconnectMs(3000), _begun(false), _connected(false), _tls(false),
+    : _cb(NULL), _reconnectMs(3000), _begun(false), _connected(false),
       _nextConnectMs(0), _port(0), _rxState(RX_HDR), _rxNeed(2), _rxGot(0),
       _fin(false), _opcode(0), _fragLen(0), _fragGot(0),
       _ctlLen(0), _msgOpcode(0), _msg(NULL), _msgLen(0), _msgCap(0) {
@@ -606,15 +559,7 @@ class WebSocketsClient {
     _url[0] = 0;
   }
 
-  void begin(const char* host, uint16_t port, const char* url, bool tls = false) {
-    _plain.stop();
-    _secure.stop();
-    _connected = false;
-    _tls = tls;
-    if (_tls) {
-      _secure.useBuiltinCACertBundle();
-      _secure.setHandshakeTimeout(10);
-    }
+  void begin(const char* host, uint16_t port, const char* url) {
     if (host) {
       strncpy(_host, host, sizeof(_host) - 1);
       _host[sizeof(_host) - 1] = 0;
@@ -638,11 +583,11 @@ class WebSocketsClient {
       if ((int32_t)(millis() - _nextConnectMs) >= 0) _tryConnect();
       return;
     }
-    if (!_io()->connected()) {
+    if (!_client.connected()) {
       _onDrop();
       return;
     }
-    while (_io()->available() > 0) {
+    while (_client.available() > 0) {
       if (!_pumpRx()) {
         _onDrop();
         return;
@@ -655,8 +600,7 @@ class WebSocketsClient {
   }
 
   void disconnect() {
-    _plain.stop();
-    _secure.stop();
+    _client.stop();
     bool was = _connected;
     _connected = false;
     _rxState = RX_HDR;
@@ -675,13 +619,10 @@ class WebSocketsClient {
   bool _begun;
   bool _connected;
   uint32_t _nextConnectMs;
-  char _host[96];
-  char _url[64];
+  char _host[64];
+  char _url[32];
   uint16_t _port;
-  bool _tls;
-  WiFiClient _plain;
-  WiFiClientSecure _secure;
-  Client* _io() { return _tls ? (Client*)&_secure : (Client*)&_plain; }
+  WiFiClient _client;
 
   RxState _rxState;
   size_t _rxNeed;
@@ -700,7 +641,7 @@ class WebSocketsClient {
   size_t _msgCap;
 
   void _onDrop() {
-    _io()->stop();
+    _client.stop();
     bool was = _connected;
     _connected = false;
     _rxState = RX_HDR;
@@ -714,15 +655,13 @@ class WebSocketsClient {
   void _tryConnect() {
     mcxStage(STAGE_WS_CONNECT);
     mcxFeedWdt();
-    bool tcpOk = _tls ? (_secure.connect(_host, _port, 10000) != 0)
-                      : (_plain.connect(_host, _port, WS_CONNECT_TIMEOUT_MS) != 0);
-    if (!tcpOk) {
+    if (!_client.connect(_host, _port, WS_CONNECT_TIMEOUT_MS)) {
 
       _nextConnectMs = millis() + _reconnectMs;
       return;
     }
     if (!_doHandshake()) {
-      _io()->stop();
+      _client.stop();
       if (_cb) _cb(WStype_ERROR, (uint8_t*)"handshake", 9);
       _nextConnectMs = millis() + _reconnectMs;
       return;
@@ -770,18 +709,18 @@ class WebSocketsClient {
                      "Sec-WebSocket-Version: 13\r\n\r\n",
                      _url, _host, (unsigned)_port, keyB64);
     if (n <= 0 || (size_t)n >= sizeof(req)) return false;
-    if (_io()->write((const uint8_t*)req, (size_t)n) != (size_t)n) return false;
+    if (_client.write((const uint8_t*)req, (size_t)n) != (size_t)n) return false;
 
     static char resp[4096];
     size_t got = 0;
     resp[0] = 0;
     uint32_t start = millis();
     while (got < sizeof(resp) - 1) {
-      int avail = _io()->available();
+      int avail = _client.available();
       if (avail > 0) {
         size_t want = sizeof(resp) - 1 - got;
         if ((size_t)avail < want) want = (size_t)avail;
-        int rd = _io()->read((uint8_t*)resp + got, want);
+        int rd = _client.read((uint8_t*)resp + got, want);
         if (rd <= 0) break;
         got += (size_t)rd;
         resp[got] = 0;
@@ -831,14 +770,14 @@ class WebSocketsClient {
     memcpy(mask, &r, 4);
     memcpy(hdr + hn, mask, 4);
     hn += 4;
-    if (_io()->write(hdr, hn) != hn) return false;
+    if (_client.write(hdr, hn) != hn) return false;
     uint8_t chunk[256];
     size_t off = 0;
     while (off < len) {
       size_t n = len - off;
       if (n > sizeof(chunk)) n = sizeof(chunk);
       for (size_t i = 0; i < n; i++) chunk[i] = data[off + i] ^ mask[(off + i) & 3];
-      if (_io()->write(chunk, n) != n) return false;
+      if (_client.write(chunk, n) != n) return false;
       off += n;
       if ((off & 0x3FFF) == 0) mcxFeedWdt();
     }
@@ -897,11 +836,11 @@ class WebSocketsClient {
 
   bool _pumpRx() {
     mcxStage(STAGE_WS_RX);
-    while (_io()->available() > 0) {
+    while (_client.available() > 0) {
       mcxFeedWdt();
       if (_rxState == RX_HDR) {
-        while (_rxGot < 2 && _io()->available() > 0) {
-          int c = _io()->read();
+        while (_rxGot < 2 && _client.available() > 0) {
+          int c = _client.read();
           if (c < 0) return true;
           _rxHdr[_rxGot++] = (uint8_t)c;
         }
@@ -931,8 +870,8 @@ class WebSocketsClient {
           _rxGot = 0;
         }
       } else if (_rxState == RX_EXT) {
-        while (_rxGot < _rxNeed && _io()->available() > 0) {
-          int c = _io()->read();
+        while (_rxGot < _rxNeed && _client.available() > 0) {
+          int c = _client.read();
           if (c < 0) return true;
           _rxHdr[2 + _rxGot++] = (uint8_t)c;
         }
@@ -948,17 +887,17 @@ class WebSocketsClient {
       } else {
         bool ctl = (_opcode == 0x8 || _opcode == 0x9 || _opcode == 0xA);
         size_t want = (size_t)(_fragLen - _fragGot);
-        size_t avail = (size_t)_io()->available();
+        size_t avail = (size_t)_client.available();
         size_t take = want < avail ? want : avail;
         if (ctl) {
           if (_ctlLen + take > sizeof(_ctlBuf)) return false;
-          int rd = _io()->read(_ctlBuf + _ctlLen, take);
+          int rd = _client.read(_ctlBuf + _ctlLen, take);
           if (rd <= 0) return true;
           _ctlLen += (size_t)rd;
           _fragGot += (size_t)rd;
         } else {
           if (!_msgEnsure(_msgLen + want)) return false;
-          int rd = _io()->read(_msg + _msgLen, take);
+          int rd = _client.read(_msg + _msgLen, take);
           if (rd <= 0) return true;
           _msgLen += (size_t)rd;
           _fragGot += (size_t)rd;
@@ -3022,20 +2961,8 @@ static uint32_t gLastFrameMs = 0;
 static uint32_t gConnectedMs = 0;
 static uint32_t gRegisterSentMs = 0;
 static bool     gWsBegun = false;
-static char     gNodeHost[96] = "";
+static char     gNodeHost[64] = "";
 static uint16_t gNodePort = 0;
-static char     gNodePath[64] = "/ws";
-static bool     gNodeTls = false;
-struct McxEndpoint { char host[96]; char path[64]; uint16_t port; bool tls; };
-static McxEndpoint gEndpoints[REGISTRY_MAX_ENDPOINTS];
-static McxEndpoint gFetchEndpoints[REGISTRY_MAX_ENDPOINTS];
-static uint8_t  gEndpointCount = 0;
-static uint8_t  gEndpointIdx = 0;
-static bool     gRegistryTried = false;
-static uint32_t gRegistryLastFetchMs = 0;
-static uint32_t gWsDownSinceMs = 0;
-static bool     gFailoverPending = false;
-static bool     gIntentionalDrop = false;
 static uint8_t  gRegFailStreak = 0;
 static bool     gConnectedSinceBegin = false;
 static uint32_t gWsBeginMs = 0;
@@ -3840,7 +3767,6 @@ static void sendWallSolve() {
 
 static void doReconnect(const char* why) {
   logf_("WS", "reconnect (%s): app state reset, library retry owns redial", why);
-  gIntentionalDrop = gWsUp;
   gWsUp = false;
   gRegistered = false;
   gHasMaze = false;
@@ -3857,369 +3783,34 @@ static void doReconnect(const char* why) {
   webSocket.disconnect();
 }
 
-static bool regHostOk(const char* h) {
-  size_t n = strlen(h);
-  if (n == 0 || n >= 96 || h[0] == '.' || h[0] == '-' || h[n - 1] == '.') return false;
-  for (size_t i = 0; i < n; i++) {
-    char c = h[i];
-    if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-          (c >= '0' && c <= '9') || c == '.' || c == '-')) return false;
-    if (c == '.' && h[i + 1] == '.') return false;
-  }
-  int oct[4], parts = 0;
-  const char* q = h;
-  bool ip = true;
-  while (ip && parts < 4) {
-    if (*q < '0' || *q > '9') { ip = false; break; }
-    int v = 0, digits = 0;
-    while (*q >= '0' && *q <= '9' && digits < 4) { v = v * 10 + (*q - '0'); q++; digits++; }
-    if (v > 255) { ip = false; break; }
-    oct[parts++] = v;
-    if (parts < 4) { if (*q != '.') ip = false; else q++; }
-  }
-  if (ip && parts == 4 && *q == 0) {
-    int a = oct[0], b = oct[1];
-    if (a == 0 || a == 10 || a == 127 || a >= 224) return false;
-    if (a == 169 && b == 254) return false;
-    if (a == 172 && b >= 16 && b <= 31) return false;
-    if (a == 192 && b == 168) return false;
-    if (a == 100 && b >= 64 && b <= 127) return false;
-  }
-  return true;
-}
-
-static bool parseWsUrl(const char* url, McxEndpoint& ep) {
-  bool tls;
-  const char* rest;
-  if (strncmp(url, "wss://", 6) == 0) { tls = true; rest = url + 6; }
-  else if (strncmp(url, "ws://", 5) == 0) { tls = false; rest = url + 5; }
-  else return false;
-  const char* slash = strchr(rest, '/');
-  size_t authLen = slash ? (size_t)(slash - rest) : strlen(rest);
-  if (authLen == 0 || authLen >= sizeof(ep.host) + 8) return false;
-  char auth[112];
-  memcpy(auth, rest, authLen);
-  auth[authLen] = 0;
-  if (strchr(auth, '@') || strchr(auth, '[')) return false;
-  uint32_t port = tls ? 443 : 80;
-  char* colon = strrchr(auth, ':');
-  if (colon) {
-    if (colon == auth || !colon[1]) return false;
-    port = 0;
-    for (const char* q = colon + 1; *q; q++) {
-      if (*q < '0' || *q > '9') return false;
-      port = port * 10 + (uint32_t)(*q - '0');
-      if (port > 65535) return false;
-    }
-    if (port == 0) return false;
-    *colon = 0;
-  }
-  if (!regHostOk(auth)) return false;
-  strncpy(ep.host, auth, sizeof(ep.host) - 1);
-  ep.host[sizeof(ep.host) - 1] = 0;
-  ep.port = (uint16_t)port;
-  ep.tls = tls;
-  strncpy(ep.path, "/ws", sizeof(ep.path) - 1);
-  if (slash) {
-    size_t pl = strcspn(slash, "?#");
-    if (pl == 0 || pl >= sizeof(ep.path)) return false;
-    for (size_t i = 0; i < pl; i++) {
-      unsigned char c = (unsigned char)slash[i];
-      if (c <= 0x20 || c == '"' || c == '<' || c == '>' || c == '\\' ||
-          c == '^' || c == '`' || c == '{' || c == '|' || c == '}') return false;
-    }
-    memcpy(ep.path, slash, pl);
-    ep.path[pl] = 0;
-  }
-  return true;
-}
-
-static bool addEndpointTo(McxEndpoint* list, uint8_t& count, const McxEndpoint& ep,
-                          uint8_t cap) {
-  for (uint8_t i = 0; i < count; i++)
-    if (list[i].port == ep.port && list[i].tls == ep.tls &&
-        strcmp(list[i].host, ep.host) == 0 && strcmp(list[i].path, ep.path) == 0)
-      return false;
-  if (count >= cap) return false;
-  uint8_t at = count;
-  if (!ep.tls)
-    for (uint8_t i = 0; i < count; i++) if (list[i].tls) { at = i; break; }
-  for (uint8_t i = count; i > at; i--) list[i] = list[i - 1];
-  list[at] = ep;
-  count++;
-  return true;
-}
-
-static void addSeedEndpoint(McxEndpoint* list, uint8_t& count) {
-  McxEndpoint seed;
-  memset(&seed, 0, sizeof(seed));
-  strncpy(seed.host, MCX_NODE_HOST, sizeof(seed.host) - 1);
-  strncpy(seed.path, "/ws", sizeof(seed.path) - 1);
-  seed.port = MCX_NODE_PORT;
-  seed.tls = false;
-  if (!addEndpointTo(list, count, seed, REGISTRY_MAX_ENDPOINTS) && count > 0) {
-    bool present = false;
-    for (uint8_t i = 0; i < count; i++)
-      if (strcmp(list[i].host, seed.host) == 0 && list[i].port == seed.port) present = true;
-    if (!present) list[count - 1] = seed;
-  }
-}
-
-static bool regJsonString(const char* obj, const char* key, char* out, size_t cap) {
-  char pat[24];
-  snprintf(pat, sizeof(pat), "\"%s\"", key);
-  const char* q = strstr(obj, pat);
-  if (!q) return false;
-  q += strlen(pat);
-  while (*q == ' ' || *q == '\t' || *q == ':') q++;
-  if (*q != '"') return false;
-  q++;
-  size_t n = 0;
-  while (*q && *q != '"') {
-    char c = *q++;
-    if (c == '\\' && *q) c = *q++;
-    if (n + 1 >= cap) return false;
-    out[n++] = c;
-  }
-  if (*q != '"') return false;
-  out[n] = 0;
-  return true;
-}
-
-static bool regJsonOnline(const char* obj) {
-  const char* q = strstr(obj, "\"online\"");
-  if (!q) return false;
-  q += 8;
-  while (*q == ' ' || *q == '\t' || *q == ':') q++;
-  return strncmp(q, "true", 4) == 0;
-}
-
-static bool fetchRegistry() {
-  gRegistryLastFetchMs = millis();
-  if (ESP.getFreeHeap() < 50000) {
-    logf_("REG", "heap %u too low for TLS fetch, seed fallback", (unsigned)ESP.getFreeHeap());
-    return false;
-  }
-  WiFiClientSecure c;
-  c.useBuiltinCACertBundle();
-  c.setHandshakeTimeout(10);
-  logf_("REG", "fetching https://%s%s (CA bundle verify)", MCX_REGISTRY_HOST, MCX_REGISTRY_PATH);
-  if (!c.connect(MCX_REGISTRY_HOST, MCX_REGISTRY_PORT, 10000)) {
-    logf_("REG", "registry connect failed, seed fallback");
-    return false;
-  }
-  char req[256];
-  int rn = snprintf(req, sizeof(req),
-      "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: MunexESP\r\n"
-      "Accept: application/json\r\nConnection: close\r\n\r\n",
-      MCX_REGISTRY_PATH, MCX_REGISTRY_HOST);
-  if (c.write((const uint8_t*)req, (size_t)rn) != (size_t)rn) { c.stop(); return false; }
-  uint32_t deadline = millis() + REGISTRY_FETCH_MS;
-  char line[192];
-  size_t ln = 0;
-  int status = 0;
-  bool inHeaders = true, chunked = false;
-  long contentLen = -1;
-  long chunkLeft = -1;
-  bool chunkLine = true;
-  char chunkBuf[24];
-  size_t chunkBufLen = 0;
-  uint8_t fetchCount = 0;
-  int seen = 0, onlineSeen = 0;
-  int depth = 0, targetDepth = 2;
-  bool firstByte = true, inStr = false, esc = false, capturing = false, capBad = false;
-  static char obj[1536];
-  size_t objLen = 0;
-  long bodyBytes = 0;
-  while ((int32_t)(millis() - deadline) < 0) {
-    mcxFeedWdt();
-    int avail = c.available();
-    if (avail <= 0) {
-      if (!c.connected()) break;
-      delay(2);
-      continue;
-    }
-    uint8_t buf[512];
-    int rd = c.read(buf, avail < (int)sizeof(buf) ? (size_t)avail : sizeof(buf));
-    if (rd <= 0) { delay(2); continue; }
-    for (int i = 0; i < rd; i++) {
-      char ch = (char)buf[i];
-      if (inHeaders) {
-        if (ch == '\n') {
-          line[ln] = 0;
-          if (ln && line[ln - 1] == '\r') line[--ln] = 0;
-          if (status == 0) {
-            const char* sp = strchr(line, ' ');
-            status = sp ? atoi(sp + 1) : 0;
-          } else if (ln == 0) {
-            inHeaders = false;
-            if (status != 200) {
-              logf_("REG", "registry HTTP %d, seed fallback", status);
-              c.stop();
-              return false;
-            }
-          } else if (strncasecmp(line, "Content-Length:", 15) == 0) {
-            contentLen = atol(line + 15);
-          } else if (strncasecmp(line, "Transfer-Encoding:", 18) == 0 &&
-                     strcasestr(line, "chunked")) {
-            chunked = true;
-          }
-          ln = 0;
-        } else if (ln + 1 < sizeof(line)) {
-          line[ln++] = ch;
-        }
-        continue;
-      }
-      if (chunked) {
-        if (chunkLine) {
-          if (ch == '\n') {
-            chunkBuf[chunkBufLen] = 0;
-            chunkLeft = strtol(chunkBuf, NULL, 16);
-            chunkBufLen = 0;
-            chunkLine = false;
-            if (chunkLeft == 0) { i = rd; break; }
-          } else if (ch != '\r' && chunkBufLen + 1 < sizeof(chunkBuf)) {
-            chunkBuf[chunkBufLen++] = ch;
-          }
-          continue;
-        }
-        if (chunkLeft == 0) {
-          if (ch == '\n') chunkLine = true;
-          continue;
-        }
-        chunkLeft--;
-      }
-      if (++bodyBytes > 131072) { c.stop(); logf_("REG", "registry body too big"); return false; }
-      if (firstByte) {
-        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
-        targetDepth = (ch == '[') ? 1 : 2;
-        firstByte = false;
-      }
-      if (capturing) {
-        if (objLen + 1 < sizeof(obj)) obj[objLen++] = ch;
-        else capBad = true;
-      }
-      if (inStr) {
-        if (esc) esc = false;
-        else if (ch == '\\') esc = true;
-        else if (ch == '"') inStr = false;
-        continue;
-      }
-      if (ch == '"') { inStr = true; continue; }
-      if (ch == '{') {
-        depth++;
-        if (!capturing && depth == targetDepth) {
-          capturing = true; capBad = false; objLen = 0;
-          obj[objLen++] = ch;
-        }
-      } else if (ch == '}') {
-        if (capturing && depth == targetDepth) {
-          obj[objLen] = 0;
-          capturing = false;
-          seen++;
-          if (!capBad && regJsonOnline(obj)) {
-            onlineSeen++;
-            char url[192];
-            McxEndpoint ep;
-            memset(&ep, 0, sizeof(ep));
-            if (regJsonString(obj, "ws_url", url, sizeof(url)) && parseWsUrl(url, ep)) {
-              if (addEndpointTo(gFetchEndpoints, fetchCount, ep,
-                                REGISTRY_MAX_ENDPOINTS - 1))
-                logf_("REG", "online %s://%s:%u%s", ep.tls ? "wss" : "ws",
-                      ep.host, (unsigned)ep.port, ep.path);
-            } else {
-              logf_("REG", "skipping online node with bad ws_url");
-            }
-          }
-        }
-        depth--;
-      }
-      if (!chunked && contentLen >= 0 && bodyBytes >= contentLen) { i = rd; break; }
-    }
-    if (status == 200 && !inHeaders &&
-        ((chunked && chunkLeft == 0 && !chunkLine) ||
-         (!chunked && contentLen >= 0 && bodyBytes >= contentLen)))
-      break;
-  }
-  c.stop();
-  if (status != 200 || inHeaders) {
-    logf_("REG", "registry fetch incomplete (status=%d), keeping previous list", status);
-    return false;
-  }
-  addSeedEndpoint(gFetchEndpoints, fetchCount);
-  memcpy(gEndpoints, gFetchEndpoints, sizeof(gEndpoints));
-  gEndpointCount = fetchCount;
-  gEndpointIdx = 0;
-  logf_("REG", "registry ok: %d nodes, %d online, %u endpoints (seed last-resort)",
-        seen, onlineSeen, (unsigned)gEndpointCount);
-  return true;
-}
-
-static void applyEndpoint() {
-  const McxEndpoint& ep = gEndpoints[gEndpointIdx];
-  strncpy(gNodeHost, ep.host, sizeof(gNodeHost) - 1);
-  gNodeHost[sizeof(gNodeHost) - 1] = 0;
-  strncpy(gNodePath, ep.path, sizeof(gNodePath) - 1);
-  gNodePath[sizeof(gNodePath) - 1] = 0;
-  gNodePort = ep.port;
-  gNodeTls = ep.tls;
-  logf_("REG", "endpoint %u/%u %s://%s:%u%s", (unsigned)(gEndpointIdx + 1),
-        (unsigned)gEndpointCount, ep.tls ? "wss" : "ws", ep.host,
-        (unsigned)ep.port, ep.path);
+static void pickConfiguredNode() {
+  strncpy(gNodeHost, MCX_NODE_HOST, sizeof(gNodeHost) - 1);
+  gNodeHost[sizeof(gNodeHost) - 1] = '\0';
+  gNodePort = MCX_NODE_PORT;
 }
 
 static void wsBeginCurrent() {
   IPAddress ip;
   if (WiFi.hostByName(gNodeHost, ip)) {
-    logf_("WS", "begin %s://%s:%d%s (resolved %s)", gNodeTls ? "wss" : "ws",
-          gNodeHost, (int)gNodePort, gNodePath, ip.toString().c_str());
+    logf_("WS", "begin %s:%d/ws (resolved %s)", gNodeHost, (int)gNodePort,
+          ip.toString().c_str());
   } else {
-    logf_("WS", "begin %s://%s:%d%s (DNS pending; library resolves per attempt)",
-          gNodeTls ? "wss" : "ws", gNodeHost, (int)gNodePort, gNodePath);
+    logf_("WS", "begin %s:%d/ws (DNS pending here; library resolves per attempt)",
+          gNodeHost, (int)gNodePort);
   }
-  webSocket.begin(gNodeHost, gNodePort, gNodePath, gNodeTls);
+  webSocket.begin(gNodeHost, gNodePort, "/ws");
   gWsBegun = true;
   gWsBeginMs = millis();
-  gWsDownSinceMs = millis();
   gConnectedSinceBegin = false;
   if (gPhase != PH_CHALLENGE) gPhase = PH_REGISTER;
-}
-
-static void advanceEndpoint(const char* why) {
-  if (gEndpointCount == 0) {
-    uint8_t n = 0;
-    addSeedEndpoint(gEndpoints, n);
-    gEndpointCount = n;
-    gEndpointIdx = 0;
-  } else if (gEndpointIdx + 1 < gEndpointCount) {
-    gEndpointIdx++;
-  } else {
-    if ((uint32_t)(millis() - gRegistryLastFetchMs) >= REGISTRY_REFETCH_MIN_MS &&
-        WiFi.status() == WL_CONNECTED)
-      fetchRegistry();
-    gEndpointIdx = 0;
-  }
-  logf_("REG", "failover (%s) -> endpoint %u/%u", why,
-        (unsigned)(gEndpointIdx + 1), (unsigned)gEndpointCount);
-  applyEndpoint();
-  wsBeginCurrent();
 }
 
 static void wsEnsureBegun() {
   if (gWsBegun) return;
   if (!gNtpOk) return;
   if (WiFi.status() != WL_CONNECTED) return;
-  if (!gRegistryTried) {
-    gRegistryTried = true;
-    fetchRegistry();
-  }
-  if (gEndpointCount == 0) {
-    uint8_t n = 0;
-    addSeedEndpoint(gEndpoints, n);
-    gEndpointCount = n;
-    gEndpointIdx = 0;
-  }
-  applyEndpoint();
+  pickConfiguredNode();
+  logf_("WS", "using configured node %s:%d", gNodeHost, (int)gNodePort);
   wsBeginCurrent();
 }
 
@@ -5377,18 +4968,14 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
   switch (type) {
     case WStype_CONNECTED: {
       gWsUp = true;
-      gWsDownSinceMs = 0;
-      gFailoverPending = false;
       gConnectedSinceBegin = true;
       gConnectedMs = millis();
       gLastFrameMs = millis();
       gMazeAskDone = false;
-      logf_("WS", "connected to %s://%s:%d%s", gNodeTls ? "wss" : "ws",
-            gNodeHost, (int)gNodePort, gNodePath);
+      logf_("WS", "connected to %s:%d", gNodeHost, (int)gNodePort);
 
       if (!gNtpOk) {
         logf_("WS", "NTP not synced yet - holding register until clock sane");
-        gIntentionalDrop = true;
         webSocket.disconnect();
         gWsUp = false;
         break;
@@ -5411,9 +4998,6 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
       gPhase = PH_WS;
 
       logf_("WS", "disconnected (wasUp=%d)", wasUp ? 1 : 0);
-      gWsDownSinceMs = millis();
-      if (wasUp && !gIntentionalDrop) gFailoverPending = true;
-      gIntentionalDrop = false;
       break;
     }
     case WStype_TEXT:
@@ -5544,18 +5128,11 @@ static void wsWatchdog(uint32_t now) {
 
   if (!gWsUp && WiFi.status() == WL_CONNECTED) {
     wsEnsureBegun();
-    if (gWsBegun && gFailoverPending) {
-      gFailoverPending = false;
-      advanceEndpoint("disconnect");
-    } else if (gWsBegun && gWsDownSinceMs != 0 &&
-               (now - gWsDownSinceMs) > WS_FAILOVER_MS) {
-      advanceEndpoint("no connect in 25s");
-    }
     static uint32_t lastDownLog = 0;
     if ((now - lastDownLog) > 30000) {
       lastDownLog = now;
-      logf_("WS", "link down, retrying %s://%s:%d%s (wifi %s, ntp %s)...",
-            gNodeTls ? "wss" : "ws", gNodeHost, (int)gNodePort, gNodePath,
+      logf_("WS", "link down, library retrying %s:%d/ws (wifi %s, ntp %s)...",
+            gNodeHost, (int)gNodePort,
             WiFi.localIP().toString().c_str(), gNtpOk ? "ok" : (gNtpDead ? "dead" : "wait"));
     }
   }
@@ -5824,8 +5401,8 @@ static void miningTick(uint32_t now) {
 }
 
 static void identitySelfPrint() {
-  logf_("BOOT", "Munex ESP miner - chain=%d registry=%s seed=%s:%d", MCX_CHAIN_ID,
-        MCX_REGISTRY_HOST, MCX_NODE_HOST, MCX_NODE_PORT);
+  logf_("BOOT", "Munex ESP miner - chain=%d node=%s:%d", MCX_CHAIN_ID,
+        MCX_NODE_HOST, MCX_NODE_PORT);
   logf_("BOOT", "chip=%s cores=%d cpu=%dMHz flash=%u heap=%u psram=%u",
         ESP.getChipModel(), (int)ESP.getChipCores(), (int)ESP.getCpuFreqMHz(),
         (unsigned)ESP.getFlashChipSize(), (unsigned)ESP.getFreeHeap(),

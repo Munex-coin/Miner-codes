@@ -368,8 +368,6 @@ DEFAULT_SETTINGS = {
         "ws://62.83.173.198:8080/ws",
     ],
     "fallback_node": "ws://62.83.173.198:8080/ws",
-    "registry_url": "https://munex-registry.munex.workers.dev/nodes",
-    "registry_refresh_interval": 120,
     "ws_path": "/ws",
     "ws_port": 8080,
     "move_timeout": 15.0,
@@ -385,19 +383,11 @@ DEFAULT_SETTINGS = {
     "cpu_percent": 50,
 }
 
-# Auto-connect: by default the miner asks the registry which nodes are
-# online and connects to the best one; no node IP is asked at startup.
-# The seed is only the fallback when the registry is down or every
-# registry node fails. --node / --prompt-node are explicit overrides.
+# Seed fallback: every miner connects here by default. Users can type
+# another node IP/host at the startup prompt, pass --node, or edit
+# node_list.py (same folder as this file) to add fallback nodes.
 SEED_NODE_IP = "62.83.173.198"
 FALLBACK_NODE = "ws://62.83.173.198:8080/ws"
-REGISTRY_URL_DEFAULT = "https://munex-registry.munex.workers.dev/nodes"
-REGISTRY_FETCH_TIMEOUT = 5.0
-REGISTRY_PROBE_TIMEOUT = 3.0
-REGISTRY_PROBE_LIMIT = 12
-REGISTRY_REFRESH_INTERVAL = 120.0
-REGISTRY_FORCE_MIN_INTERVAL = 10.0
-REGISTRY_FAILURE_RETRY_INTERVAL = 30.0
 WS_PATH = "/ws"
 WS_DEFAULT_PORT = 8080
 
@@ -1489,250 +1479,20 @@ def load_fallback_nodes():
     return [FALLBACK_NODE]
 
 
-_registry_cache = {"url": "", "at": 0.0, "failed_at": 0.0, "entries": [], "sig": ()}
-
-
-def _registry_url(settings=None) -> str:
-    raw = (os.environ.get("MCX_REGISTRY_URL")
-           or (settings or {}).get("registry_url")
-           or REGISTRY_URL_DEFAULT)
-    raw = str(raw).strip()
-    if "animax-plorer" in raw:
-        raw = REGISTRY_URL_DEFAULT
-    return raw or REGISTRY_URL_DEFAULT
-
-
-def _registry_refresh_interval(settings=None) -> float:
-    try:
-        v = float((settings or {}).get("registry_refresh_interval")
-                  or REGISTRY_REFRESH_INTERVAL)
-    except (TypeError, ValueError):
-        v = REGISTRY_REFRESH_INTERVAL
-    return min(3600.0, max(15.0, v))
-
-
-def _validate_registry_url(url: str):
-    from urllib.parse import urlparse
-    try:
-        u = urlparse(url)
-    except Exception:
-        return "that registry URL does not look right"
-    host = (u.hostname or "").lower()
-    if u.scheme == "https" and host:
-        return None
-    if u.scheme == "http" and host in ("localhost", "127.0.0.1", "::1"):
-        return None
-    return "registry URL must be https:// (http:// only for a local registry)"
-
-
-def _fetch_registry_payload(url: str, timeout: float = REGISTRY_FETCH_TIMEOUT):
-    err = _validate_registry_url(url)
-    if err:
-        raise ValueError(err)
-    import urllib.request
-
-    class _Redirects(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, req, fp, code, msg, headers, newurl):
-            if _validate_registry_url(newurl):
-                raise ValueError("registry redirect to a non-https URL refused")
-            return super().redirect_request(req, fp, code, msg, headers, newurl)
-
-    req = urllib.request.Request(
-        url, headers={"Accept": "application/json",
-                      "User-Agent": "Munex-PC-Miner"})
-    opener = urllib.request.build_opener(_Redirects, urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as resp:
-        status = getattr(resp, "status", 200)
-        if status != 200:
-            raise OSError(f"registry HTTP {status}")
-        body = resp.read(1_000_001)
-    if len(body) > 1_000_000:
-        raise ValueError("registry response too large")
-    return json.loads(body.decode("utf-8"))
-
-
-def _as_int(v):
-    if isinstance(v, bool):
-        return None
-    try:
-        return int(v)
-    except (TypeError, ValueError):
-        return None
-
-
-def _first_int(node: dict, keys):
-    for k in keys:
-        v = _as_int(node.get(k))
-        if v is not None:
-            return v
-    return None
-
-
-def _registry_rank_key(e: dict):
-    return (1 if e.get("online") else 0,
-            1 if e.get("probed") else 0,
-            e["height"] if e.get("height") is not None else -1,
-            e["miners"] if e.get("miners") is not None else -1,
-            e["peers"] if e.get("peers") is not None else -1,
-            float(e.get("last_ok") or 0),
-            0 if e.get("height_stale") else 1)
-
-
-def _parse_registry_payload(payload) -> list:
-    nodes = payload.get("nodes") if isinstance(payload, dict) else payload
-    if not isinstance(nodes, list):
-        return []
-    by_url = {}
-    for n in nodes:
-        if not isinstance(n, dict) or not n.get("ws_url"):
-            continue
-        kind, url = _normalize_node_input(str(n["ws_url"]))
-        if kind != "url":
-            continue
-        try:
-            last_ok = float(n.get("last_ok") or 0)
-        except (TypeError, ValueError):
-            last_ok = 0.0
-        entry = {
-            "url": url,
-            "online": n.get("online") is True,
-            "probed": n.get("probed") is True,
-            "height": _first_int(n, ("height", "chain_height",
-                                     "block_height", "tip_height")),
-            "miners": _first_int(n, ("miners", "miners_active",
-                                     "active_miners", "miner_count")),
-            "peers": _first_int(n, ("peers", "peer_count", "peers_active")),
-            "last_ok": last_ok,
-            "height_stale": n.get("height_stale") is True,
-            "seed": n.get("seed") is True,
-        }
-        old = by_url.get(url)
-        if old is None or _registry_rank_key(entry) > _registry_rank_key(old):
-            by_url[url] = entry
-    return list(by_url.values())
-
-
-def _rank_registry_entries(entries: list) -> list:
-    return sorted(sorted(entries, key=lambda e: e["url"]),
-                  key=_registry_rank_key, reverse=True)
-
-
-async def _probe_node_url(url: str, timeout: float = REGISTRY_PROBE_TIMEOUT):
-    """TCP/TLS reachability probe (no WS handshake, no registration)."""
-    from urllib.parse import urlparse
-    start = time.monotonic()
-    writer = None
-    try:
-        u = urlparse(url)
-        host = u.hostname
-        if not host:
-            return False, 0.0
-        port = u.port or (443 if u.scheme == "wss" else 8080)
-        ssl_ctx = None
-        if u.scheme == "wss":
-            import ssl
-            ssl_ctx = ssl.create_default_context()
-        _reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port, ssl=ssl_ctx,
-                                    server_hostname=host if ssl_ctx else None),
-            timeout=timeout)
-        return True, time.monotonic() - start
-    except Exception:
-        return False, time.monotonic() - start
-    finally:
-        if writer is not None:
-            try:
-                writer.close()
-            except Exception:
-                pass
-
-
-async def _probe_ranked_entries(entries: list):
-    ranked = _rank_registry_entries(entries)
-    online = [e for e in ranked if e["online"]]
-    offline = [e["url"] for e in ranked if not e["online"]]
-    head, tail = online[:REGISTRY_PROBE_LIMIT], online[REGISTRY_PROBE_LIMIT:]
-    if head:
-        results = await asyncio.gather(
-            *(_probe_node_url(e["url"]) for e in head))
-        probed = sorted(
-            zip(head, results),
-            key=lambda pair: (1 if pair[1][0] else 0,
-                              _registry_rank_key(pair[0]), -pair[1][1]),
-            reverse=True)
-        head = [e for e, _r in probed]
-    return [e["url"] for e in head + tail], offline
-
-
-async def _fetch_registry_entries(settings: dict, force_refresh: bool = False) -> list:
-    url = _registry_url(settings)
-    now = time.time()
-    cache = _registry_cache
-    same = cache["url"] == url
-    age = now - cache["at"] if same and cache["at"] else None
-    if same and age is not None:
-        if age < _registry_refresh_interval(settings) and (
-                not force_refresh or age < REGISTRY_FORCE_MIN_INTERVAL):
-            return list(cache["entries"])
-    if (force_refresh and same and cache["failed_at"]
-            and now - cache["failed_at"] < REGISTRY_FAILURE_RETRY_INTERVAL):
-        return list(cache["entries"])
-    try:
-        payload = await asyncio.to_thread(
-            _fetch_registry_payload, url, REGISTRY_FETCH_TIMEOUT)
-        entries = _parse_registry_payload(payload)
-    except Exception as e:
-        cache.update(url=url, failed_at=now)
-        if not same:
-            cache.update(at=0.0, entries=[], sig=())
-        log(f"Registry unavailable ({type(e).__name__}: {e}); "
-            f"using {'last known nodes + ' if cache['entries'] else ''}"
-            f"seed fallback {FALLBACK_NODE}", "warning", "net0")
-        return list(cache["entries"])
-    sig = tuple(sorted(e["url"] for e in entries))
-    cache.update(url=url, at=now, failed_at=0.0, entries=entries, sig=sig)
-    online_n = sum(1 for e in entries if e["online"])
-    log(f"Registry: {len(entries)} node(s), {online_n} online", "info", "net0")
-    return list(entries)
-
-
-async def discover_nodes(settings: dict, force_refresh: bool = False,
-                         pinned_url=None) -> list:
+async def discover_nodes(settings: dict, force_refresh: bool = False) -> list:
     """Candidate WS URLs, in order:
-       1. an explicit --node/--prompt-node override, if any
-       2. registry online nodes, best first (registry probed, then
-          height, then miners; top candidates also TCP/TLS-probed here,
-          reachable ones first)
-       3. the seed fallback ws://62.83.173.198:8080/ws
-       4. registry offline nodes, node_list.py, then any old saved
-          node_url as a last resort (never as a pin).
-    A down registry never stops the miner: the seed is always tried."""
-    settings = settings or {}
+       1. the user-pinned node_url (typed at the prompt / --node), if any
+       2. fallback nodes from node_list.py beside the miner, in list
+          order (first reachable is used); built-in seed 62.83.173.198
+          when node_list.py is missing or broken.
+    No automatic node discovery: users connect to nodes manually."""
     candidates, seen = [], set()
-
     def add(u):
         if u and u not in seen:
-            seen.add(u)
-            candidates.append(u)
-
-    if pinned_url:
-        kind, value = _normalize_node_input(str(pinned_url))
-        if kind in ("url", "default"):
-            add(value)
-    entries = await _fetch_registry_entries(settings, force_refresh)
-    online_urls, offline_urls = await _probe_ranked_entries(entries)
-    for u in online_urls:
-        add(u)
-    add(FALLBACK_NODE)
-    for u in offline_urls:
-        add(u)
+            seen.add(u); candidates.append(u)
+    add((settings.get("node_url") or "").strip() or None)
     for u in load_fallback_nodes():
         add(u)
-    saved = (settings.get("node_url") or "").strip()
-    if saved:
-        kind, value = _normalize_node_input(saved)
-        if kind in ("url", "default"):
-            add(value)
     return candidates
 
 
@@ -3848,15 +3608,12 @@ class PCMiner:
         self._maze_keys = None
         self._ever_registered = False
         self.node_url = node_url
-        # Only an explicit --node/--prompt-node choice is pinned (tried
-        # first, still fails over). Default None = registry auto-connect.
-        self._pinned_node_url = node_url
         self._node_candidates = deque()
-        self._failed_node_urls = set()
-        self._registry_task = None
-        # _session_dropped: a live session dropped, so the next loop
-        # iteration refreshes the registry and fails over to the next
-        # best node instead of retrying the dropped one first.
+        # Reconnect bookkeeping. _session_dropped is set when a live
+        # session's socket drops, so the next loop iteration refreshes
+        # the candidate list (saved node + node_list.py) before
+        # reconnecting. _discovery_force_refresh is set when the
+        # candidate list is exhausted.
         self._session_dropped = False
         self._discovery_force_refresh = False
         self.ws = None
@@ -4047,7 +3804,7 @@ class PCMiner:
                 self.ws = None
             start = time.time()
             self.ws = await websockets.connect(url, ping_interval=20, ping_timeout=60,
-                                                open_timeout=10, close_timeout=20, max_size=2**24)
+                                                open_timeout=30, close_timeout=20, max_size=2**24)
             self.node_url = url
             self.reconn_attempts = 0
             # RECONNECT-RACE-1: fresh socket — no stale move loop may use it.
@@ -5073,20 +4830,15 @@ class PCMiner:
         set). The nav loop schedules this and returns; by the time
         it runs, the nav task is done, so the cancel is a no-op."""
         try:
-            if await self.connect() and await self.register():
+            await self.connect()
+            if await self.register():
                 await self.request_state_sync()
                 log(f"Recovery: re-registered with node", "success", "net0")
                 self._recovery_done = True
-            else:
-                log("Recovery reconnect failed; failing over to next node",
-                    "warning", "net0")
-                await self.disconnect()
-                self._session_dropped = True
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log(f"Recovery reconnect failed: {e}", "error", "net0")
-            self._session_dropped = True
         finally:
             if getattr(self, "_recovery_task", None) is asyncio.current_task():
                 self._recovery_task = None
@@ -6360,58 +6112,6 @@ class PCMiner:
             self._pool.broken = True
             log(f"Worker pool unavailable ({type(e).__name__}: {e}) — using threads", "warning", "sys0")
 
-    async def _next_node_candidate(self, failed_url=None, reason=""):
-        """Refresh the registry and pick the next node to try.
-
-        Returns (url, cycle_exhausted). A failed/dropped node is skipped
-        until every other candidate has had a turn; only then is the
-        failed set cleared (cycle_exhausted, caller backs off) and the
-        best node retried. With one node total that node is retried."""
-        if failed_url:
-            self._failed_node_urls.add(failed_url)
-        nodes = await discover_nodes(
-            load_settings(), force_refresh=True,
-            pinned_url=getattr(self, "_pinned_node_url", None))
-        fresh = [u for u in nodes if u not in self._failed_node_urls]
-        exhausted = False
-        if not fresh:
-            exhausted = True
-            self._failed_node_urls.clear()
-            fresh = [u for u in nodes if u != failed_url] or nodes or [FALLBACK_NODE]
-        self.node_url = fresh[0]
-        self._node_candidates = deque(fresh[1:])
-        self.reconn_attempts = 0
-        if failed_url and self.node_url != failed_url:
-            log(f"Failing over ({reason or 'node failed'}) to "
-                f"{_c(CYN, self.node_url)}", "warning", "net0")
-        else:
-            log(f"Using node: {_c(CYN, self.node_url)}", "info", "net0")
-        return self.node_url, exhausted
-
-    async def _registry_refresh_loop(self):
-        """Periodically refresh the failover candidate list. A live
-        session is never dropped just because a better node appeared."""
-        while self.running:
-            await asyncio.sleep(_registry_refresh_interval(load_settings()))
-            if not self.running:
-                break
-            try:
-                nodes = await discover_nodes(
-                    load_settings(), force_refresh=True,
-                    pinned_url=getattr(self, "_pinned_node_url", None))
-                rest = [u for u in nodes
-                        if u != self.node_url
-                        and u not in self._failed_node_urls]
-                if rest != list(self._node_candidates):
-                    self._node_candidates = deque(rest)
-                    log(f"Registry refreshed: {len(rest)} failover "
-                        f"candidate(s), current node unchanged",
-                        "info", "net0")
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                log(f"Registry refresh failed: {e}", "warning", "net0")
-
     async def run(self):
         log(f"Starting miner {_c(CYN, self.miner_id)}", "info", "sys0")
         log(f"CPU target {self.cpu_percent}% on {self._cpu_cores} cores (PoW up to x{self._cpu_max_pow}) — governor scales useful work, never the network pace",
@@ -6425,12 +6125,18 @@ class PCMiner:
         self.keepalive_task = asyncio.create_task(self.keepalive_monitor())
         self.status_report_task = asyncio.create_task(self.status_report_loop())
         self._cpu_task = asyncio.create_task(self._cpu_governor_loop())
-        self._registry_task = asyncio.create_task(self._registry_refresh_loop())
 
         while self.running:
             if not self.node_url:
+                nodes = await discover_nodes(load_settings(), force_refresh=self._discovery_force_refresh)
                 self._discovery_force_refresh = False
-                await self._next_node_candidate()
+                if not nodes:
+                    log("No node candidates available, retrying...", "warning", "net0")
+                    await asyncio.sleep(10)
+                    continue
+                self._node_candidates = deque(nodes)
+                self.node_url = self._node_candidates.popleft()
+                log(f"Using node: {_c(CYN, self.node_url)}", "info", "net0")
 
             if getattr(self, '_recovery_done', False):
                 self._recovery_done = False
@@ -6467,9 +6173,19 @@ class PCMiner:
                                 except (asyncio.CancelledError, Exception):
                                     pass
                             self.nav_task = None
-                    await asyncio.sleep(
-                        1.0 if self._session_dropped else self._reconnect_delay())
+                    await asyncio.sleep(self._reconnect_delay())
                     continue
+
+            # A dropped live session refreshes the candidate list
+            # (saved node + node_list.py) before reconnecting. The node
+            # just dropped stays first (same-node resume); the refreshed
+            # deque holds the other candidates.
+            if self.node_url and getattr(self, "_session_dropped", False):
+                self._session_dropped = False
+                _fresh = await discover_nodes(load_settings())
+                if _fresh:
+                    _cur = self.node_url
+                    self._node_candidates = deque([u for u in _fresh if u != _cur])
 
             # R51-MINERSTOP-1: a recovery reconnect owns the
             # (re)connect while it is alive. _recovery_done is
@@ -6486,31 +6202,28 @@ class PCMiner:
             if _rt is not None and not _rt.done():
                 await asyncio.sleep(1.0)
                 continue
-            # A dropped live session refreshes the registry and fails
-            # over to the next best node. The dropped node is retried
-            # only after every other candidate has had a turn (or at
-            # once when it is the only node there is).
-            if self.node_url and getattr(self, "_session_dropped", False):
-                self._session_dropped = False
-                _dropped = self.node_url
-                _record_peer_fail(_dropped)
-                _next, _exhausted = await self._next_node_candidate(
-                    _dropped, reason="disconnected")
-                if _exhausted:
-                    await asyncio.sleep(self._reconnect_delay())
-
             if not await self.connect(self.node_url):
                 _record_peer_fail(self.node_url)
-                _failed_url = self.node_url
-                _next, _exhausted = await self._next_node_candidate(
-                    _failed_url, reason="connect failed")
-                await asyncio.sleep(
-                    self._reconnect_delay() if _exhausted else 1.0)
+                self.reconn_attempts += 1
+                if self.reconn_attempts > MAX_RECONNECT:
+                    log(f"Giving up on {self.node_url}, trying next...", "warning", "net0")
+                    # Refresh candidates before moving on, and do not
+                    # re-queue the node that just failed MAX_RECONNECT
+                    # times.
+                    _failed_url = self.node_url
+                    _fresh = await discover_nodes(load_settings())
+                    _fresh = [u for u in _fresh if u != _failed_url]
+                    if _fresh:
+                        self._node_candidates = deque(_fresh)
+                    self.node_url = self._node_candidates.popleft() if self._node_candidates else None
+                    if self.node_url is None:
+                        self._discovery_force_refresh = True
+                    self.reconn_attempts = 0
+                await asyncio.sleep(self._reconnect_delay())
                 continue
 
             if await self.register():
                 _record_peer_ok(self.node_url)
-                self._failed_node_urls.clear()
                 self.registered = True
                 self._reload_dqn_for_current_id()
                 active_ws = self.ws
@@ -6554,17 +6267,25 @@ class PCMiner:
                 # rejected as "already connected" from another device
                 # - the old socket is this miner's own abandoned one.
                 await self.disconnect()
-                # A node that accepts TCP but never registers must not
-                # pin the miner: fail over to the next candidate.
+                # A node that accepts TCP but never registers used to
+                # pin the miner forever (no attempt counting here).
+                # Count it like a connect failure and, past
+                # MAX_RECONNECT, refresh candidates and move on.
                 _record_peer_fail(self.node_url)
-                _failed_url = self.node_url
-                _next, _exhausted = await self._next_node_candidate(
-                    _failed_url, reason="registration failed")
-                await asyncio.sleep(
-                    self._reconnect_delay() if _exhausted else 1.0)
-                continue
-            await asyncio.sleep(
-                1.0 if self._session_dropped else self._reconnect_delay())
+                self.reconn_attempts += 1
+                if self.reconn_attempts > MAX_RECONNECT:
+                    log(f"Giving up on {self.node_url} after {self.reconn_attempts} failed registrations, trying next candidate...", "warning", "net0")
+                    _failed_url = self.node_url
+                    _fresh = await discover_nodes(load_settings())
+                    _fresh = [u for u in _fresh if u != _failed_url]
+                    if _fresh:
+                        self._node_candidates = deque(_fresh)
+                    self.node_url = self._node_candidates.popleft() if self._node_candidates else None
+                    if self.node_url is None:
+                        self._discovery_force_refresh = True
+                    self.reconn_attempts = 0
+                await asyncio.sleep(self._reconnect_delay())
+            await asyncio.sleep(self._reconnect_delay())
 
         if self.heartbeat_task:
             self.heartbeat_task.cancel()
@@ -6572,14 +6293,11 @@ class PCMiner:
             self.balance_task.cancel()
         if self.keepalive_task:
             self.keepalive_task.cancel()
-        if getattr(self, "_registry_task", None):
-            self._registry_task.cancel()
 
     async def stop(self):
         self.running = False
         for task in (self.nav_task, self.heartbeat_task, self.balance_task, self.keepalive_task,
-                     getattr(self, "_cpu_task", None), getattr(self, "_pool_task", None),
-                     getattr(self, "_registry_task", None)):
+                     getattr(self, "_cpu_task", None), getattr(self, "_pool_task", None)):
             if task and not task.done():
                 task.cancel()
                 try:
@@ -6606,7 +6324,7 @@ def _normalize_node_input(raw):
 
     Returns (kind, value): kind is "keep" (blank), "default" (d/D, use
     the seed node 62.83.173.198), "auto" (clear the
-    saved node, back to registry auto-connect), "url" (value is the
+    saved node, back to the node_list.py fallback), "url" (value is the
     ws/wss URL to save), or "invalid" (value is a plain error message).
     Accepts a bare IP/host (ws://<host>:8080/ws), host:port
     (ws://<host>:<port>/ws), or a full ws:// / wss:// URL (a missing
@@ -6698,86 +6416,55 @@ def _save_node_url(settings, url):
 
 
 def _prompt_node_url(settings):
-    """Ask which node to use. Only called for --prompt-node; the default
-    startup never asks and auto-connects via the registry instead.
+    """Ask which node to use, interactive terminals only.
 
-    Returns the pinned node URL, or None for registry auto-connect.
-    Blank keeps the current saved node (auto when none is saved). A
-    typed IP/host/URL is saved as node_url. "d" uses the default seed
-    node 62.83.173.198. "auto" clears the saved node.
-    Non-TTY stdin never prompts and never stalls (returns None)."""
+    Blank keeps the current saved node (or the node_list.py fallback
+    when none is saved). A typed IP/host/URL is saved as node_url.
+    Typing "d" uses the default seed node 62.83.173.198. Typing
+    "auto" clears the saved node and returns to the
+    node_list.py fallback (seed node by default).
+    Non-TTY stdin (pipes, automation) never prompts and never stalls."""
     try:
         if not sys.stdin.isatty():
-            return None
+            return
     except Exception:
-        return None
+        return
     current = (settings.get("node_url") or "").strip()
-    shown = current if current else "auto (registry, seed 62.83.173.198 fallback)"
+    shown = current if current else "auto (node_list.py fallback, seed 62.83.173.198 first)"
     print(f"\n{_c(CYN, 'Which node should this miner use?')}{RST}")
     print(f"  Current: {_c(CYN, shown)}{RST}")
     print("  Press Enter to keep it, type a node IP/host/URL to change it")
     print("  (example: 216.82.17.91  or  ws://216.82.17.91:8080/ws  or a wss:// tunnel link),")
     print("  [input d = default seed node 62.83.173.198]")
-    print("  or type auto to clear the saved node and use registry auto-connect.")
+    print("  or type auto to clear the saved node and use the node_list.py fallback.")
     while True:
         try:
             ans = input(f"{_c(CYN, 'Node IP/host/URL [d = default seed 62.83.173.198, Enter = keep current]: ')}{RST}")
         except (EOFError, KeyboardInterrupt):
             print(f"  Keeping current node: {_c(CYN, shown)}{RST}")
-            return current or None
+            return
         kind, value = _normalize_node_input(ans)
         if kind == "keep":
             print(f"  Keeping current node: {_c(CYN, shown)}{RST}")
-            return current or None
+            return
         if kind == "default":
             _save_node_url(settings, value)
             print(f"  Using default seed node: {_c(CYN, value)}{RST} (saved for next time)")
-            return value
+            return
         if kind == "auto":
             _save_node_url(settings, "")
-            print(f"  Saved node cleared. Using {_c(CYN, 'auto (registry)')}{RST}")
-            return None
+            print(f"  Saved node cleared. Using {_c(CYN, 'auto (node_list.py fallback)')}{RST}")
+            return
         if kind == "url":
             _save_node_url(settings, value)
             print(f"  Using node: {_c(CYN, value)}{RST} (saved for next time)")
-            return value
+            return
         print(f"{_c(RED, '  Not a valid node: ' + value + '.')}{RST} "
               f"Try an IP like 216.82.17.91, a ws:// or wss:// URL, d for default seed 62.83.173.198, auto, or Enter to keep current.")
 
-
-def _resolve_node_choice(args, settings):
-    """Pinned node URL for this run, or None for registry auto-connect.
-
-    Default: no node prompt, no IP input; an old saved node_url is not
-    a pin. Only an explicit --node or --prompt-node overrides auto."""
-    node = getattr(args, "node", None)
-    if node:
-        kind, value = _normalize_node_input(node)
-        if kind in ("url", "default"):
-            _save_node_url(settings, value)
-            print(f"Node: {_c(CYN, value)}{RST} (--node override, "
-                  f"registry failover if it dies)")
-            return value
-        if kind == "auto":
-            _save_node_url(settings, "")
-            print(f"Node: {_c(CYN, 'auto (registry)')}{RST}")
-            return None
-        raise SystemExit(
-            f"Invalid --node value: {value}. Use an IP/host, a ws:// or "
-            f"wss:// URL, d for the seed node, or auto for the registry.")
-    if getattr(args, "prompt_node", False):
-        return _prompt_node_url(settings)
-    print(f"Node: {_c(CYN, 'auto (registry)')}{RST} "
-          f"(seed {SEED_NODE_IP} fallback; --node IP or --prompt-node to override)")
-    return None
-
-
 async def main():
     parser = argparse.ArgumentParser(description="PC Miner — Official MCX PoG Miner")
-    parser.add_argument("--node", help="Optional node override: IP/host, ws:// or wss:// URL, d = seed node, auto = registry. Default: registry auto-connect, no node prompt")
-    parser.add_argument("--prompt-node", action="store_true",
-                        help="Ask which node to use (IP/host/URL, d = seed, auto = registry). Default: no prompt, registry auto-connect")
-    parser.add_argument("--registry-url", help="Registry /nodes URL override (https; saved in settings)")
+    parser.add_argument("--node", help="WebSocket URL (pins one node and skips the node prompt; saved as node_url)")
     parser.add_argument("--wallet", help="Wallet address")
     parser.add_argument("--privkey", help="Private key hex")
     parser.add_argument("--miner-id", help="Custom base miner ID")
@@ -6792,12 +6479,6 @@ async def main():
     args = parser.parse_args()
 
     settings = load_settings()
-    if args.registry_url:
-        _err = _validate_registry_url(args.registry_url.strip())
-        if _err:
-            raise SystemExit(f"Invalid --registry-url: {_err}")
-        settings["registry_url"] = args.registry_url.strip()
-        save_settings(settings)
     first_run = not settings.get("wallet")
 
     # CPU-TARGET-1: resolve target precedence CLI > prompt > settings > 50.
@@ -6948,12 +6629,16 @@ async def main():
     model_format = settings.get("model_format", "json")
     core_suffix = settings.get("core_suffix", "genius")
 
-    # No node IP input by default: registry auto-connect unless the
-    # user explicitly passed --node or --prompt-node.
-    pinned_node_url = _resolve_node_choice(args, settings)
+    if args.node:
+        # Existing behaviour exactly: value saved as given, no prompt.
+        _save_node_url(settings, args.node)
+    else:
+        # No --node flag: ask which node to use (interactive only;
+        # blank keeps saved/auto, auto clears the saved node).
+        _prompt_node_url(settings)
 
     miner = PCMiner(args.wallet, args.privkey, miner_id=args.miner_id,
-                    node_url=pinned_node_url,
+                    node_url=args.node or settings.get("node_url") or None,
                     core_suffix=core_suffix, mazepriv=mp, mazepub=mz,
                     pqc_pub=pqc_pub, pqc_priv=pqc_priv, model_format=model_format,
                     cpu_percent=cpu_percent, proc_workers=args.procs, max_maze_size=args.max_maze_size, local_gen=(not args.no_local_gen))
