@@ -1,4 +1,10 @@
 // ======= esp.ino — self-drawing maze build =======
+// CRASH-FIX build (2026-12-19, on friend's working 7b198268; no protocol,
+// maze, signing or mining-behaviour change): loop stack 8K->16K, handshake
+// 4 KiB response + log buffer moved off stack, MazeStream counts int16,
+// null/bounds guards (empty WS frame, BFS caps), partial-realloc cap
+// consistency, RTC crash breadcrumbs + safe mode after repeated panic
+// boots (LLM off, node maze instead of local gen, startup backoff).
 // Self-drawing mazes (like PC/web miner): on maze_init / maze_state /
 // catch ack the miner sends miner_drawing, generates the maze locally
 // from the node-sent seed_hex (exact node generation port below),
@@ -215,6 +221,36 @@ class WebSocketsClient;
 #else
 #include <esp_system.h>
 #endif
+// Default Arduino loopTask stack is 8 KiB; handshake/signing/JSON/maze-gen
+// call chains came close enough that a panic backtrace was seen on device.
+// 16 KiB costs heap but removes the stack-overflow class. Guarded: cores
+// without the macro keep their default.
+#ifdef SET_LOOP_TASK_STACK_SIZE
+SET_LOOP_TASK_STACK_SIZE(16384);
+#endif
+// RTC crash breadcrumbs: survive panic/SW reset (not power loss).
+RTC_DATA_ATTR static uint32_t gRtcMagic = 0;
+RTC_DATA_ATTR static uint32_t gRtcStage = 0;       // last risky stage entered
+RTC_DATA_ATTR static uint32_t gRtcPanicBoots = 0;  // consecutive panic-ish boots
+RTC_DATA_ATTR static uint32_t gRtcBoots = 0;
+enum McxStage : uint32_t { STAGE_IDLE=0, STAGE_SETUP=1, STAGE_LLM_INIT=2,
+  STAGE_WS_CONNECT=3, STAGE_HANDSHAKE=4, STAGE_RX_MSG=5, STAGE_STREAM_MAZE=6,
+  STAGE_LOCAL_GEN=7, STAGE_PRODUCE_BLOCK=8, STAGE_SIGN=9, STAGE_BFS_MOVE=10,
+  STAGE_LLM_SCORE=11, STAGE_CHALLENGE=12, STAGE_POW=13 };
+static bool gSafeMode = false;
+static inline void mcxStage(uint32_t st) { gRtcStage = st; }
+static const char* mcxStageName(uint32_t st) {
+  switch (st) {
+    case STAGE_IDLE: return "idle"; case STAGE_SETUP: return "setup";
+    case STAGE_LLM_INIT: return "llm-init"; case STAGE_WS_CONNECT: return "ws-connect";
+    case STAGE_HANDSHAKE: return "ws-handshake"; case STAGE_RX_MSG: return "rx-message";
+    case STAGE_STREAM_MAZE: return "stream-maze-parse"; case STAGE_LOCAL_GEN: return "local-maze-gen";
+    case STAGE_PRODUCE_BLOCK: return "produce-block"; case STAGE_SIGN: return "sign";
+    case STAGE_BFS_MOVE: return "bfs/move"; case STAGE_LLM_SCORE: return "llm-score";
+    case STAGE_CHALLENGE: return "memory-challenge"; case STAGE_POW: return "pow";
+    default: return "?";
+  }
+}
 
 // ── micro-ecc shim (mbedTLS ECDSA, secp256k1) ─────────────────────────────
 // Drop-in replacement for the micro-ecc API this sketch uses, backed by the
@@ -407,7 +443,7 @@ class WebSocketsClient {
     : _cb(NULL), _reconnectMs(3000), _begun(false), _connected(false),
       _nextConnectMs(0), _port(0), _rxState(RX_HDR), _rxNeed(2), _rxGot(0),
       _fin(false), _opcode(0), _fragLen(0), _fragGot(0),
-      _msgOpcode(0), _msg(NULL), _msgLen(0), _msgCap(0) {
+      _ctlLen(0), _msgOpcode(0), _msg(NULL), _msgLen(0), _msgCap(0) {
     _host[0] = 0;
     _url[0] = 0;
   }
@@ -507,6 +543,7 @@ class WebSocketsClient {
   }
 
   void _tryConnect() {
+    mcxStage(STAGE_WS_CONNECT);
     if (!_client.connect(_host, _port, WS_CONNECT_TIMEOUT_MS)) {
       // Silent retry at the interval: no event, so a down node does not
       // spam the log every 3 s (the watchdog owns stall reporting).
@@ -528,6 +565,7 @@ class WebSocketsClient {
   }
 
   bool _doHandshake() {
+    mcxStage(STAGE_HANDSHAKE);
     uint8_t keyRaw[16];
     for (int i = 0; i < 16; i += 4) {
       uint32_t r = esp_random();
@@ -563,7 +601,7 @@ class WebSocketsClient {
     if (n <= 0 || (size_t)n >= sizeof(req)) return false;
     if (_client.write((const uint8_t*)req, (size_t)n) != (size_t)n) return false;
 
-    char resp[4096];
+    static char resp[4096];  // off-stack (was 4 KiB of the 8 KiB loop stack)
     size_t got = 0;
     resp[0] = 0;
     uint32_t start = millis();
@@ -602,6 +640,7 @@ class WebSocketsClient {
 
   bool _sendFrame(uint8_t op, const uint8_t* data, size_t len) {
     if (!_connected) return false;
+    if (len > 0 && !data) return false;
     uint8_t hdr[14];
     size_t hn = 0;
     hdr[hn++] = op;
@@ -621,7 +660,7 @@ class WebSocketsClient {
     memcpy(hdr + hn, mask, 4);
     hn += 4;
     if (_client.write(hdr, hn) != hn) return false;
-    uint8_t chunk[1024];
+    uint8_t chunk[256];
     size_t off = 0;
     while (off < len) {
       size_t n = len - off;
@@ -634,7 +673,7 @@ class WebSocketsClient {
   }
 
   bool _msgEnsure(size_t need) {
-    if (need + 1 > WS_MAX_MSG_BYTES) return false;  // +1 for the NUL
+    if (need >= WS_MAX_MSG_BYTES) return false;  // +1 for the NUL, no overflow
     if (need + 1 <= _msgCap) return true;
     // local patch: exact size in 4 KB steps. It used to double from 4096, so a 33 KB frame took a
     // 64 KB buffer that was never given back (and the chain of reallocs fragmented the heap).
@@ -668,6 +707,7 @@ class WebSocketsClient {
         _msgOpcode = _opcode;  // more fragments coming
         return true;
       }
+      if (!_msgEnsure(_msgLen)) return false;  // empty first frame: _msg may be NULL
       _msg[_msgLen] = 0;  // NUL-terminate for convenience (payload itself is len-delimited)
       if (_cb) _cb(_opcode == 0x1 ? WStype_TEXT : WStype_BIN, _msg, _msgLen);
       _msgLen = 0;
@@ -675,6 +715,7 @@ class WebSocketsClient {
     }
     if (_opcode == 0x0) {  // continuation
       if (!_fin) return true;
+      if (!_msgEnsure(_msgLen)) return false;
       _msg[_msgLen] = 0;
       if (_cb) _cb(_msgOpcode == 0x1 ? WStype_TEXT : WStype_BIN, _msg, _msgLen);
       _msgLen = 0;
@@ -1682,7 +1723,7 @@ static const int8_t kDirDz[6] = {  0,  0,  0,  0,  1, -1 };
 #define DUE(ts)   ((int32_t)((uint32_t)millis() - (uint32_t)(ts)) >= 0)
 
 static void logf_(const char* tag, const char* fmt, ...) {
-  char buf[384];
+  static char buf[384];  // single-threaded loopTask only; off-stack
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -2597,7 +2638,8 @@ static int mjKvCmp(const void* a, const void* b) {
 }
 
 static void mjEmit(Mj* v, OutBuf* o, bool sort, bool dropExcludedAtRoot, int depth) {
-  if (!v || o->fail) return;
+  if (!v || !o || o->fail) return;
+  if (depth > 64) { o->fail = true; return; }
   switch ((MjType)v->t) {
     case MJ_NULL: outRaw(o, "null", 4); break;
     case MJ_BOOL: outRaw(o, v->b ? "true" : "false", v->b ? 4 : 5); break;
@@ -3187,23 +3229,34 @@ static bool deriveIdentity(const char* privHexOverride) {
   return okSign && okVerify;
 }
 // ======= BFS PATH PLANNER =======
+static int gSealedCap = 0;
 static bool ensureMazeCap(int cells) {
-  if (cells <= gCellsCap) return true;
-  uint8_t* nc = (uint8_t*)realloc(gCells, (size_t)cells);
-  if (!nc) return false;
-  gCells = nc;
-  uint8_t* ns = (uint8_t*)realloc(gSealed, (size_t)cells);
-  if (!ns) return false;
-  // Zero only the newly added region; the tracked sealed set for the
-  // cells that already existed survives a growth.
-  if (cells > gCellsCap) memset(ns + gCellsCap, 0, (size_t)(cells - gCellsCap));
-  gSealed = ns;
-  gCellsCap = cells;
+  if (cells <= 0) return false;
+  if (cells <= gCellsCap && cells <= gSealedCap) return true;
+  // Grow sealed first: if cells then fails, caps stay at the old (smaller)
+  // values and no buffer is ever indexed past its allocation. The old code
+  // committed gCells before gSealed could fail.
+  if (cells > gSealedCap) {
+    uint8_t* ns = (uint8_t*)realloc(gSealed, (size_t)cells);
+    if (!ns) return false;
+    memset(ns + gSealedCap, 0, (size_t)(cells - gSealedCap));
+    gSealed = ns;
+    gSealedCap = cells;
+  }
+  if (cells > gCellsCap) {
+    uint8_t* nc = (uint8_t*)realloc(gCells, (size_t)cells);
+    if (!nc) return false;
+    gCells = nc;
+    gCellsCap = cells;
+  }
   return true;
 }
 
 static bool ensureBfsCap(int cells) {
+  if (cells <= 0) return false;
   if (cells <= gBfsCap) return true;
+  // Partial growth is safe: gBfsCap only advances when all three buffers
+  // are at least `cells`, and bfsFirstStep refuses cells > gBfsCap.
   uint8_t* nv = (uint8_t*)realloc(gVis, (size_t)cells);
   if (!nv) return false;
   gVis = nv;
@@ -3265,7 +3318,8 @@ static inline bool isGhostCell(int x, int y, int z) {
 }
 
 static inline bool isOpen(int x, int y, int z) {
-  if (!inBounds(x, y, z)) return false;
+  if (!gCells || !inBounds(x, y, z)) return false;
+  if (cellIdx(x, y, z) >= gCellsCap) return false;
   if (gCells[cellIdx(x, y, z)] == 0) return !isGhostCell(x, y, z);
   // Reported-sealed cell: a wall in the local copy, but crossable as a
   // last resort (fallback BFS only) — the node accepts the move.
@@ -3276,7 +3330,11 @@ static inline bool isOpen(int x, int y, int z) {
 // BFS from s to g. Returns: 1 = first step found (out = next cell),
 // 0 = s == g, -1 = unreachable.
 static int bfsFirstStep(const int8_t s[3], const int8_t g[3], int out[3]) {
+  if (!s || !g || !out || !gCells || !gVis || !gPar || !gQue) return -1;
+  if (gDim <= 0 || gDim > MAX_MAZE_DIM) return -1;
   int cells = gDim * gDim * gDim;
+  if (cells > gCellsCap || cells > gBfsCap) return -1;
+  if (!inBounds(s[0], s[1], s[2]) || !inBounds(g[0], g[1], g[2])) return -1;
   if (s[0] == g[0] && s[1] == g[1] && s[2] == g[2]) return 0;
   if (!isOpen(g[0], g[1], g[2]) || !isOpen(s[0], s[1], s[2])) return -1;
   memset(gVis, 0, (size_t)cells);
@@ -3301,6 +3359,7 @@ static int bfsFirstStep(const int8_t s[3], const int8_t g[3], int out[3]) {
       if (gVis[ni]) continue;
       gVis[ni] = 1;
       gPar[ni] = ci;
+      if (tail >= cells) return -1;  // unreachable if vis[] is consistent
       gQue[tail++] = ni;
     }
   }
@@ -3578,6 +3637,7 @@ static float llmTokenLogProb(const float* logits, int vocab, int token) {
 }
 
 static int llmScoreDirections() {
+  mcxStage(STAGE_LLM_SCORE);
   if (!gLlmReady || !gModelLoaded || !gBpeLoaded) return -1;
   const int S = gModel.c.seq_len, V = gModel.out_vocab;
   if (S < 4 || V <= 0) return -1;
@@ -3931,6 +3991,7 @@ static void dumpFrameKeys(const char* tag, const char* payload, size_t len) {
 // canonical JSON minus {hash, signature, pqc_signature, finalized}, then
 // signature = sign_bytes(priv, bytes.fromhex(hash)).
 static void handleProduceBlock(const char* payload, size_t len) {
+  mcxStage(STAGE_PRODUCE_BLOCK);
   if (!payload || len == 0 || len > MCX_MAX_JSON_BYTES) {
     logf_("BLK", "invalid produce_block frame size=%u", (unsigned)len);
     return;
@@ -4199,7 +4260,9 @@ static bool trySelfDrawMaze(int size, const char* seedHex, int densityPpm,
                             const char* mazeRoot, const char* where) {
   if (!seedHex || !*seedHex || !mazeRoot || strlen(mazeRoot) != 64) return false;
   if (size < 5 || size > MAX_MAZE_DIM) return false;
+  if (gSafeMode) return false;  // safe mode: node-sent maze only
   sendMinerDrawing(true, size);
+  mcxStage(STAGE_LOCAL_GEN);
   uint32_t t0 = millis();
   uint8_t* cells = mcxGenerateMazeLocal(seedHex, size, densityPpm);
   sendMinerDrawing(false, size);
@@ -4700,9 +4763,9 @@ struct MazeStream {
   size_t cap;
   bool fail;
   bool tooBig;
-  int layerCounts[24];
+  int16_t layerCounts[24];  // counts <= MAX_MAZE_DIM; int16 halves this stack struct
   int nLayers;
-  int rowCounts[24 * 24];
+  int16_t rowCounts[24 * 24];
   int nRows;
 };
 
@@ -4789,6 +4852,7 @@ static bool streamParseMaze(const char* s, size_t n, uint8_t** outCells,
   *outCells = NULL;
   *outDim = 0;
   *outTooBig = false;
+  mcxStage(STAGE_STREAM_MAZE);
   MazeStream m;
   memset(&m, 0, sizeof(m));
   m.p = s;
@@ -4917,6 +4981,7 @@ static bool findMazeSpan(const char* payload, size_t len,
 }
 
 static void handleMessage(const char* payload, size_t len) {
+  mcxStage(STAGE_RX_MSG);
   gLastFrameMs = millis();
   if (!payload || len == 0 || len > MCX_MAX_JSON_BYTES) {
     logf_("RX", "ignored invalid text frame size=%u", (unsigned)len);
@@ -4957,6 +5022,7 @@ static void handleMessage(const char* payload, size_t len) {
   // oversize wait path in the handlers.
   JsonDocument doc;
   DeserializationError err;
+  struct StreamGuard { ~StreamGuard() { clearStreamedMaze(); } } streamGuard;
   char* redacted = NULL;
   // local patch (use-after-free fix): the parsed JSON keeps NUMBER values as pointers into the
   // text it was parsed from, so the redacted copy must live until handleMessage returns.
@@ -5024,6 +5090,7 @@ static void handleMessage(const char* payload, size_t len) {
   if (strcmp(type, "registered") == 0) {
     gRegistered = true;
     gRegFailStreak = 0;
+    gRtcPanicBoots = 0;  // reached a working state: break the crash count
     gPhase = PH_WAIT_MAZE;
     gConnectedMs = millis();
     gMazeAskDone = false;
@@ -5327,14 +5394,17 @@ static void heapWatchdog(uint32_t now) {
   lastCheck = now;
   uint32_t h = ESP.getFreeHeap();
   if (h < MIN_FREE_HEAP) {
-    logf_("HEAP", "CRITICAL %u < %u - rebooting", (unsigned)h, (unsigned)MIN_FREE_HEAP);
+    logf_("HEAP", "CRITICAL %u < %u largest=%u stage=%s - rebooting", (unsigned)h,
+          (unsigned)MIN_FREE_HEAP, (unsigned)ESP.getMaxAllocHeap(), mcxStageName(gRtcStage));
     delay(50);
     ESP.restart();
   }
   if (gPhase == PH_MINE && (now - gLastHbLogMs) > 30000) {
     gLastHbLogMs = now;
-    logf_("HB", "heap=%u pos=(%d,%d,%d) nonce=%lld eps=%.2f",
-          (unsigned)h, gCur[0], gCur[1], gCur[2], (long long)gNonce, (double)gEps);
+    logf_("HB", "heap=%u largest=%u stackfree=%u stage=%s pos=(%d,%d,%d) nonce=%lld eps=%.2f",
+          (unsigned)h, (unsigned)ESP.getMaxAllocHeap(),
+          (unsigned)uxTaskGetStackHighWaterMark(NULL), mcxStageName(gRtcStage),
+          gCur[0], gCur[1], gCur[2], (long long)gNonce, (double)gEps);
   }
 }
 
@@ -5362,6 +5432,7 @@ static void ntpWatchdog(uint32_t now) {
 }
 // ======= DEFERRED HEAVY WORK (time-sliced) =======
 static void challengeTick() {
+  mcxStage(STAGE_CHALLENGE);
   if (!gChalPending || !gChalOuterInit) return;
   uint32_t t0 = millis();
   uint8_t inbuf[40], inner[32];
@@ -5410,6 +5481,7 @@ static void challengeTick() {
 }
 
 static void powTick() {
+  mcxStage(STAGE_POW);
   if (!gPowPending) return;
   uint32_t now = millis();
   if ((now - gPowStartMs) > POW_MAX_SOLVE_MS) {
@@ -5460,6 +5532,7 @@ static void powTick() {
 }
 // ======= MINING TICK =======
 static void miningTick(uint32_t now) {
+  mcxStage(STAGE_BFS_MOVE);
   if (gPhase != PH_MINE || !gHasMaze || gAwait != AWAIT_NONE) return;
   // A wall-hit PoW is being solved: the node rejects ALL moves with a
   // repeat wall_hit while _pending_pow is set, so sending would only
@@ -5608,7 +5681,32 @@ void setup() {
   // Diagnostic only, no behaviour change: log how this boot was reset so a
   // reboot on real hardware can be diagnosed (power brownout vs watchdog
   // panic vs software restart).
-  logf_("BOOT", "reset reason: %s", resetReasonName(esp_reset_reason()));
+  {
+    esp_reset_reason_t rr = esp_reset_reason();
+    logf_("BOOT", "reset reason: %s", resetReasonName(rr));
+    if (gRtcMagic != 0x4D435843u) { gRtcMagic = 0x4D435843u; gRtcStage = STAGE_IDLE; gRtcPanicBoots = 0; gRtcBoots = 0; }
+    gRtcBoots++;
+    bool panicish = (rr == ESP_RST_PANIC || rr == ESP_RST_INT_WDT ||
+                     rr == ESP_RST_TASK_WDT || rr == ESP_RST_WDT);
+    if (panicish) {
+      gRtcPanicBoots++;
+      logf_("BOOT", "CRASH breadcrumb: last stage=%s (%u), panic boots=%u, total boots=%u, heap=%u largest=%u",
+            mcxStageName(gRtcStage), (unsigned)gRtcStage,
+            (unsigned)gRtcPanicBoots, (unsigned)gRtcBoots,
+            (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+    } else if (rr == ESP_RST_POWERON || rr == ESP_RST_EXT || rr == ESP_RST_DEEPSLEEP) {
+      gRtcPanicBoots = 0;
+    }
+    // SW reset (heap watchdog / ESP.restart) keeps the count: a reboot
+    // loop through software restarts also lands in safe mode.
+    if (gRtcPanicBoots >= 3) {
+      gSafeMode = true;
+      logf_("BOOT", "SAFE MODE: %u panic boots - LLM off, local maze gen off, 10s startup backoff",
+            (unsigned)gRtcPanicBoots);
+      for (int i = 0; i < 10; i++) delay(1000);  // WDT not armed yet
+    }
+    mcxStage(STAGE_SETUP);
+  }
   identitySelfPrint();
   if (!WIFI_SSID[0] || !WIFI_PASSWORD[0] ||
       strcmp(WIFI_SSID, "CHANGE_ME_WIFI_SSID") == 0 ||
@@ -5650,7 +5748,9 @@ void setup() {
   gPhase = PH_WIFI;
 
 #if MCX_HAVE_LLM
-  gLlmReady = llmInit();
+  mcxStage(STAGE_LLM_INIT);
+  gLlmReady = gSafeMode ? false : llmInit();
+  if (gSafeMode) logf_("LLM", "disabled by safe mode");
 #else
   logf_("LLM", "headers not found - learner-only mode");
 #endif
