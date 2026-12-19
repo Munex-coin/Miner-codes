@@ -1,11 +1,4 @@
 // ======= esp.ino — self-drawing maze build =======
-// NTP FIX (2026-12-19): NEVER register with an unsynced clock. The node
-// rejects register timestamps >120 s off as "Invalid signature or banned",
-// so registering with a tiny unsynced ts looped FAILED/banned forever.
-// Now: WS begin waits for sane NTP time (epoch > 2024-01-01), NTP retries
-// rotate server sets every 30 s with the watchdog fed by loop(), and
-// sendRegister() itself refuses an insane timestamp. LittleFS mount
-// failure is nonfatal (learner-only, mining unaffected, never formatted).
 // Self-drawing mazes (like PC/web miner): on maze_init / maze_state /
 // catch ack the miner sends miner_drawing, generates the maze locally
 // from the node-sent seed_hex (exact node generation port below),
@@ -25,8 +18,8 @@
 //     oversize wait path.
 //  2. Node choice: MCX_NODE_HOST only (seed IP by default, manual
 //     IP/host in config). No automatic node discovery.
-//  3. (Superseded 2026-12-19, see NTP FIX above) NTP gates registration:
-//     an unsynced clock is rejected by the node, so wait for sane time.
+//  3. NTP no longer gates registration: on WS connect the miner registers
+//     anyway; a wrong clock is rejected by the node (registration_failed).
 //  4. Maze-state timeout 10 s -> 120 s (node cold generation up to 120 s);
 //     no duplicate get_maze_state while one is outstanding.
 //  5. wall_hit no longer adopts movenonce (it carries the ATTEMPTED nonce).
@@ -104,9 +97,7 @@
 #define MAZE_WAIT_TIMEOUT_MS          90000
 #define UPTIME_PING_INTERVAL_MS       10000
 #define BALANCE_POLL_MS               30000
-#define NTP_SANE_EPOCH                1704067200LL  // 2024-01-01 UTC; register ts must exceed this
-#define NTP_RETRY_MS                  30000         // rotate NTP server set this often while unsynced
-#define NTP_STATUS_LOG_MS             10000         // waiting-for-NTP serial status cadence
+#define NTP_MAX_WAIT_MS               180000
 #define MIN_FREE_HEAP                 40000
 #define MAX_MEM_CHALLENGE_BYTES       (64u * 1024u * 1024u)
 #define MAX_CONSECUTIVE_FAILS         5
@@ -147,6 +138,8 @@ struct Cfg;
 struct QT;
 struct Model;
 struct Scratch;
+struct McxConsensusRng;   // local patch: arduino-cli prototypes need these declared up here
+struct McxGenCtx;         // (upstream commit 9845938 forgot them)
 struct BpeTokenizer;
 // Forward declarations for the in-file shims (no third-party libraries).
 // WStype_t is a full definition here so the auto-generated prototype of
@@ -643,8 +636,9 @@ class WebSocketsClient {
   bool _msgEnsure(size_t need) {
     if (need + 1 > WS_MAX_MSG_BYTES) return false;  // +1 for the NUL
     if (need + 1 <= _msgCap) return true;
-    size_t nc = _msgCap ? _msgCap : 4096;
-    while (nc < need + 1) nc *= 2;
+    // local patch: exact size in 4 KB steps. It used to double from 4096, so a 33 KB frame took a
+    // 64 KB buffer that was never given back (and the chain of reallocs fragmented the heap).
+    size_t nc = (need + 1 + 4095u) & ~(size_t)4095u;
     if (nc > WS_MAX_MSG_BYTES) nc = WS_MAX_MSG_BYTES;
     uint8_t* nb = (uint8_t*)realloc(_msg, nc);
     if (!nb) return false;
@@ -750,7 +744,7 @@ class WebSocketsClient {
           _ctlLen += (size_t)rd;
           _fragGot += (size_t)rd;
         } else {
-          if (!_msgEnsure(_msgLen + take)) return false;
+          if (!_msgEnsure(_msgLen + want)) return false;   // local patch: the whole rest of this frame in ONE exact-size step (was: grow with every chunk)
           int rd = _client.read(_msg + _msgLen, take);
           if (rd <= 0) return true;
           _msgLen += (size_t)rd;
@@ -785,7 +779,16 @@ struct Mj {
   };
 };
 
-struct Arena { uint8_t* base; size_t cap; size_t used; };
+// local patch (NoMemory fix): an Arena may grow in separate chunks instead of one contiguous block.
+struct ArenaChunk { ArenaChunk* next; uint32_t pad; };
+#define MCX_ARENA_HDR   ((sizeof(ArenaChunk) + 7u) & ~(size_t)7u)
+#define MCX_ARENA_CHUNK 4096u
+struct Arena {
+  uint8_t* base; size_t cap; size_t used;       // current block (the only block unless grow)
+  bool full = false;                            // an allocation did not fit
+  bool grow = false;                            // chunked mode (JsonDocument)
+  ArenaChunk* chunks = NULL; size_t total = 0; size_t budget = 0;
+};
 
 struct MjParser {
   const char* p, * end;
@@ -793,7 +796,7 @@ struct MjParser {
   bool fail;
 };
 
-struct OutBuf { char* p; size_t cap; size_t len; bool fail; };
+struct OutBuf { char* p; size_t cap; size_t len; bool fail; void (*sink)(void*, const char*, size_t) = NULL; void* sinkCtx = NULL; };   // local patch: sink = flush full buffer to a consumer (streaming hash)
 
 
 #if AI_USE_LLM
@@ -2135,14 +2138,46 @@ static bool mcxSign(const uint8_t* msg, size_t len, char outHex[129]) {
 // MiniJSON types are embedded unconditionally above so this parser remains
 // available even when AI_USE_LLM is disabled.
 
+// local patch: a JSON parse may use heap in 4 KB chunks, but must never eat the last
+// MCX_ARENA_HEAP_RESERVE bytes: Wi-Fi/lwIP/mbedTLS allocate from the same heap.
+#define MCX_ARENA_HEAP_RESERVE (40u * 1024u)
+static inline size_t mcxFreeHeap() { return (size_t)ESP.getFreeHeap(); }
+
+static void arenaRelease(Arena* a);
 static void* arenaAlloc(Arena* a, size_t bytes) {
-  if (!a || !a->base || a->used > a->cap) return NULL;
-  if (bytes > SIZE_MAX - 7u) return NULL;
+  if (!a) return NULL;
+  if (bytes > SIZE_MAX - 7u - MCX_ARENA_HDR) return NULL;
   bytes = (bytes + 7u) & ~(size_t)7u;
-  if (bytes > a->cap - a->used) return NULL;
+  if (a->grow) {
+    // Chunked mode: a fragmented ESP32 heap has no 100+ KB block but plenty of 4 KB ones.
+    if (!a->base || bytes > a->cap - a->used) {
+      size_t need = MCX_ARENA_HDR + bytes;
+      size_t sz = need > MCX_ARENA_CHUNK ? need : MCX_ARENA_CHUNK;
+      if (a->total > a->budget || sz > a->budget - a->total) { a->full = true; return NULL; }
+      if (mcxFreeHeap() < sz + MCX_ARENA_HEAP_RESERVE) { a->full = true; return NULL; }
+      ArenaChunk* c = (ArenaChunk*)malloc(sz);
+      if (!c) { a->full = true; return NULL; }
+      c->next = a->chunks;
+      a->chunks = c;
+      a->total += sz;
+      a->base = (uint8_t*)c + MCX_ARENA_HDR;
+      a->cap = sz - MCX_ARENA_HDR;
+      a->used = 0;
+    }
+  } else if (!a->base || a->used > a->cap) {
+    return NULL;
+  }
+  if (bytes > a->cap - a->used) { a->full = true; return NULL; }
   void* p = a->base + a->used;
   a->used += bytes;
   return p;
+}
+
+// local patch: free every chunk of a chunked Arena (and forget the current block)
+static void arenaRelease(Arena* a) {
+  ArenaChunk* c = a->chunks;
+  while (c) { ArenaChunk* n = c->next; free(c); c = n; }
+  a->chunks = NULL; a->base = NULL; a->cap = 0; a->used = 0; a->total = 0;
 }
 
 // Validate raw UTF-8 before JSON parsing/canonical signing. Invalid UTF-8 can be
@@ -2375,7 +2410,7 @@ static Mj* mjParseValueDepth(MjParser* q, unsigned depth) {
     q->p++;
     Mj* v = mjNew(q, MJ_ARR);
     if (!v) return NULL;
-    uint32_t cap = 16, n = 0;
+    uint32_t cap = 4, n = 0;     // local patch: was 16 (64 bytes for every [x,y,z])
     Mj** it = (Mj**)arenaAlloc(q->a, cap * sizeof(Mj*));
     if (!it) { q->fail = true; return NULL; }
     mjSkipWs(q);
@@ -2507,7 +2542,23 @@ static bool mjIsExcluded(const MjKV* kv) {
 }
 
 static void outRaw(OutBuf* o, const char* s, size_t n) {
-  if (o->fail || o->len + n > o->cap) { o->fail = true; return; }
+  if (o->fail) return;
+  if (o->sink) {            // local patch: streaming mode, hand each full buffer to the sink
+    while (n) {
+      size_t room = o->cap - o->len;
+      if (room == 0) {
+        if (o->len == 0) { o->fail = true; return; }
+        o->sink(o->sinkCtx, o->p, o->len);
+        o->len = 0;
+        room = o->cap;
+      }
+      size_t k = n < room ? n : room;
+      memcpy(o->p + o->len, s, k);
+      o->len += k; s += k; n -= k;
+    }
+    return;
+  }
+  if (o->len + n > o->cap) { o->fail = true; return; }
   memcpy(o->p + o->len, s, n);
   o->len += n;
 }
@@ -2732,6 +2783,7 @@ class JsonVariantConst {
   JsonVariantConst() : _v(NULL) {}
   explicit JsonVariantConst(const Mj* v) : _v(v) {}
   bool isNull() const { return _v == NULL || _v->t == MJ_NULL; }
+  const Mj* rawMj() const { return _v; }   // local patch (diagnostic)
   template <typename T> bool is() const { return _is((T*)nullptr); }
   template <typename T> T as() const { return _as((T*)nullptr); }
   JsonVariantConst operator[](const char* key) const {
@@ -2837,9 +2889,8 @@ class JsonDocument {
     _a.cap = 0;
     _a.used = 0;
   }
-  ~JsonDocument() {
-    if (_a.base) free(_a.base);
-  }
+  ~JsonDocument() { _release(); }
+  void _release() { arenaRelease(&_a); }   // local patch: free every chunk
   JsonDocument(const JsonDocument&) = delete;
   JsonDocument& operator=(const JsonDocument&) = delete;
   JsonVariantConst operator[](const char* key) const {
@@ -2847,12 +2898,7 @@ class JsonDocument {
   }
   // Internal: used by deserializeJson. Parses payload into the arena.
   bool _parse(const char* payload, size_t len, DeserializationError& err) {
-    if (_a.base) {
-      free(_a.base);
-      _a.base = NULL;
-      _a.cap = 0;
-      _a.used = 0;
-    }
+    _release();
     _root = NULL;
     if (!payload || len == 0) {
       err = DeserializationError(DeserializationError::EmptyInput);
@@ -2862,14 +2908,12 @@ class JsonDocument {
       err = DeserializationError(DeserializationError::NoMemory);
       return false;
     }
-    size_t cap = len * 24 + 32768;
-    _a.base = (uint8_t*)malloc(cap);
-    if (!_a.base) {
-      err = DeserializationError(DeserializationError::NoMemory);
-      return false;
-    }
-    _a.cap = cap;
-    _a.used = 0;
+    // Same ceiling as before (len*24 + 32 KiB, plus a little slack for chunk headers and tails),
+    // but it is no longer one malloc: pieces are taken only as the parse needs them.
+    size_t maxCap = len * 24 + 32768;
+    _a.grow = true;
+    _a.full = false;
+    _a.budget = maxCap + maxCap / 8;
     MjParser q;
     q.p = payload;
     q.end = payload + len;
@@ -2878,11 +2922,9 @@ class JsonDocument {
     Mj* root = mjParseValue(&q);
     mjSkipWs(&q);
     if (q.fail || !root || q.p != q.end) {
-      free(_a.base);
-      _a.base = NULL;
-      _a.cap = 0;
-      _a.used = 0;
-      err = DeserializationError(DeserializationError::InvalidInput);
+      bool ranOut = _a.full;
+      _release();
+      err = DeserializationError(ranOut ? DeserializationError::NoMemory : DeserializationError::InvalidInput);
       return false;
     }
     _root = root;
@@ -2924,32 +2966,9 @@ static uint8_t  gRegFailStreak = 0;
 static bool     gConnectedSinceBegin = false; // any CONNECTED since last begin()
 static uint32_t gWsBeginMs = 0;         // millis() of the current begin()
 static uint32_t gLastRepickMs = 0;      // millis() of the last re-pick
-static bool     gNtpOk = false;          // clock sane (epoch > NTP_SANE_EPOCH)
-static bool     gRegisterPending = false; // WS up but register held for NTP sync
+static bool     gNtpOk = false;
+static bool     gNtpDead = false;   // NTP unreachable: proceed without time sync (see ntpWatchdog)
 static uint32_t gNtpWaitStartMs = 0;
-static uint32_t gNtpLastTryMs = 0;       // last configTime() (re)start
-static uint32_t gNtpLastLogMs = 0;
-static uint8_t  gNtpServerSet = 0;
-
-// Sane-clock check used by every registration path. The node rejects a
-// register timestamp more than 120 s from its own clock, so an unsynced
-// ESP clock (ts near 0) can never register — do not even try.
-static bool ntpSane() { return (int64_t)time(nullptr) > NTP_SANE_EPOCH; }
-
-// (Re)start SNTP with the next server set. Called on WiFi-up and every
-// NTP_RETRY_MS while unsynced; non-blocking, loop() keeps feeding the WDT.
-static void ntpStart() {
-  static const char* sets[3][3] = {
-    {"pool.ntp.org", "time.google.com", "time.cloudflare.com"},
-    {"0.pool.ntp.org", "time.windows.com", "time.apple.com"},
-    {"asia.pool.ntp.org", "ntp.aliyun.com", "time.nist.gov"},
-  };
-  const char** srv = sets[gNtpServerSet % 3];
-  configTime(0, 0, srv[0], srv[1], srv[2]);
-  gNtpLastTryMs = millis();
-  logf_("NTP", "sync attempt via %s / %s / %s", srv[0], srv[1], srv[2]);
-  gNtpServerSet++;
-}
 static bool     gMazeTooBig = false;
 static uint32_t gLocalGenOk = 0, gLocalGenMismatch = 0, gLocalGenFail = 0; // latest maze exceeds MAX_MAZE_DIM: wait loudly, do not reconnect-spin
 static bool     gMazeAskDone = false;
@@ -2995,8 +3014,10 @@ static void clearSealedSet() {
 
 // BFS scratch
 static uint8_t* gVis = NULL;
-static int32_t* gPar = NULL;
-static int32_t* gQue = NULL;
+// local patch: int16 (cell index < 24^3 = 13824 < 32767, and -1), half the memory of int32
+static_assert(MAX_MAZE_DIM * MAX_MAZE_DIM * MAX_MAZE_DIM < 32767, "BFS arrays are int16");
+static int16_t* gPar = NULL;
+static int16_t* gQue = NULL;
 static int      gBfsCap = 0;
 
 // deferred memory challenge
@@ -3186,14 +3207,27 @@ static bool ensureBfsCap(int cells) {
   uint8_t* nv = (uint8_t*)realloc(gVis, (size_t)cells);
   if (!nv) return false;
   gVis = nv;
-  int32_t* np = (int32_t*)realloc(gPar, (size_t)cells * sizeof(int32_t));
+  int16_t* np = (int16_t*)realloc(gPar, (size_t)cells * sizeof(int16_t));
   if (!np) return false;
   gPar = np;
-  int32_t* nq = (int32_t*)realloc(gQue, (size_t)cells * sizeof(int32_t));
+  int16_t* nq = (int16_t*)realloc(gQue, (size_t)cells * sizeof(int16_t));
   if (!nq) return false;
   gQue = nq;
   gBfsCap = cells;
   return true;
+}
+
+// local patch: once the heap is too fragmented to grow the maze buffers, reconnecting never
+// helps (observed: endless "alloc failed for 3375 cells" loop). A restart gives a clean heap.
+static uint8_t gMazeAllocFails = 0;
+static void mazeAllocFailed(int cells) {
+  logf_("MAZE", "alloc failed for %d cells (heap %u, largest block %u)", cells,
+        (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  if (++gMazeAllocFails >= 3) {
+    logf_("MAZE", "heap too fragmented for this maze - restarting to recover");
+    delay(300);
+    ESP.restart();
+  }
 }
 
 static inline int cellIdx(int x, int y, int z) { return (z * gDim + y) * gDim + x; }
@@ -3246,7 +3280,7 @@ static int bfsFirstStep(const int8_t s[3], const int8_t g[3], int out[3]) {
   if (s[0] == g[0] && s[1] == g[1] && s[2] == g[2]) return 0;
   if (!isOpen(g[0], g[1], g[2]) || !isOpen(s[0], s[1], s[2])) return -1;
   memset(gVis, 0, (size_t)cells);
-  memset(gPar, 0xFF, (size_t)cells * sizeof(int32_t));   // -1
+  memset(gPar, 0xFF, (size_t)cells * sizeof(int16_t));   // -1
   int head = 0, tail = 0;
   int si = cellIdx(s[0], s[1], s[2]);
   int gi = cellIdx(g[0], g[1], g[2]);
@@ -3416,17 +3450,9 @@ static bool llmInit() {
   tokLen = MCX_TOKENIZER_IMAGE_LEN;
 #endif
 
-  bool fsMounted = false;
-  if (!modelBase || !tokBase) {
+  if ((!modelBase || !tokBase) && LittleFS.begin(false)) {
     // Never format LittleFS automatically: that could erase model/tokenizer
-    // assets after a transient mount error. A mount failure (e.g. no
-    // LittleFS partition in the selected board scheme) is NONFATAL:
-    // learner-only mode, mining unaffected.
-    fsMounted = LittleFS.begin(false);
-    if (!fsMounted)
-      logf_("LLM", "LittleFS not mounted - learner only, mining unaffected (not formatting)");
-  }
-  if ((!modelBase || !tokBase) && fsMounted) {
+    // assets after a transient mount error. Mount failures degrade to learner-only mode.
     if (!modelBase) {
       File f = LittleFS.open(AI_MODEL_FS_PATH, "r");
       if (f) {
@@ -3619,17 +3645,8 @@ static bool wsSend(const char* json, size_t len) {
 }
 
 static void sendRegister() {
-  int64_t ts = (int64_t)time(nullptr);
-  if (ts <= NTP_SANE_EPOCH) {
-    // Hard gate: registering now only earns "Invalid signature or banned"
-    // from the node. Hold until ntpWatchdog sees a sane clock.
-    gRegisterPending = true;
-    logf_("REG", "register held: clock not synced yet (ts=%lld) - waiting for NTP",
-          (long long)ts);
-    return;
-  }
-  gRegisterPending = false;
   char authMsg[128];
+  int64_t ts = (int64_t)time(nullptr);
   snprintf(authMsg, sizeof(authMsg), "%s%s%lld", gMinerId, gWallet, (long long)ts);
   char sig[129];
   if (!mcxSign((const uint8_t*)authMsg, strlen(authMsg), sig)) {
@@ -3835,16 +3852,80 @@ static void wsBeginCurrent() {
 
 // Called when WiFi is up. Begins the client once on the configured
 // node (MCX_NODE_HOST, seed IP by default); the library's own redial
-// owns reconnects. Begin waits for sane NTP time: connecting earlier
-// only produced register attempts the node rejects for a bad clock.
+// owns reconnects. NTP must NOT delay this: it never gated the TCP
+// client, and it no longer gates REGISTER either — a dead NTP path can
+// never leave the client permanently uninitialized.
 static void wsEnsureBegun() {
   if (gWsBegun) return;
   if (WiFi.status() != WL_CONNECTED) return;
-  if (!ntpSane()) return;  // ntpWatchdog logs the wait + retries servers
   pickConfiguredNode();
   logf_("WS", "using configured node %s:%d", gNodeHost, (int)gNodePort);
   wsBeginCurrent();
 }
+// local patch (memory): incremental SHA-256 fed by OutBuf's sink, so the canonical text is never held whole.
+static void blkHashSink(void* ctx, const char* p, size_t n) {
+  mbedtls_sha256_context* c = (mbedtls_sha256_context*)ctx;
+#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
+  mbedtls_sha256_update(c, (const unsigned char*)p, n);
+#else
+  mbedtls_sha256_update_ret(c, (const unsigned char*)p, n);
+#endif
+}
+static void blkHashStart(mbedtls_sha256_context* c) {
+  mbedtls_sha256_init(c);
+#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
+  mbedtls_sha256_starts(c, 0);
+#else
+  mbedtls_sha256_starts_ret(c, 0);
+#endif
+}
+static void blkHashFinish(mbedtls_sha256_context* c, uint8_t out[32]) {
+#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
+  mbedtls_sha256_finish(c, out);
+#else
+  mbedtls_sha256_finish_ret(c, out);
+#endif
+  mbedtls_sha256_free(c);
+}
+
+// local patch (diagnostic): list the object keys of a JSON frame with their byte offsets (first
+// occurrence of each name), to show where the bytes of a big frame are.
+static void dumpFrameKeys(const char* tag, const char* payload, size_t len) {
+  char line[240];
+  size_t ln = 0;
+  uint32_t seen[48];
+  int nseen = 0;
+  line[0] = 0;
+  size_t i = 0;
+  while (i < len && nseen < 48) {
+    if (payload[i] != '"') { i++; continue; }
+    size_t j = i + 1;
+    while (j < len && payload[j] != '"') { if (payload[j] == '\\') j++; j++; }
+    if (j >= len) break;
+    size_t klen = j - (i + 1);
+    size_t k = j + 1;
+    while (k < len && payload[k] == ' ') k++;
+    if (k < len && payload[k] == ':' && klen > 0 && klen <= 24) {
+      uint32_t h = 2166136261u;
+      for (size_t t = 0; t < klen; t++) { h ^= (uint8_t)payload[i + 1 + t]; h *= 16777619u; }
+      bool dup = false;
+      for (int t = 0; t < nseen; t++) if (seen[t] == h) { dup = true; break; }
+      if (!dup) {
+        seen[nseen++] = h;
+        char piece[48];
+        int pn = snprintf(piece, sizeof(piece), "%.*s@%u ", (int)klen, payload + i + 1, (unsigned)i);
+        if (pn > 0 && (size_t)pn < sizeof(piece)) {
+          if (ln + (size_t)pn >= sizeof(line)) { logf_(tag, "keys: %s", line); ln = 0; line[0] = 0; }
+          memcpy(line + ln, piece, (size_t)pn + 1);
+          ln += (size_t)pn;
+        }
+      }
+    }
+    i = j + 1;
+  }
+  if (ln) logf_(tag, "keys: %s", line);
+}
+
 // ======= BLOCK SIGNING =======
 // Matches _embedded_sign_block(): inject producer_pub FIRST, hash = sha256 of
 // canonical JSON minus {hash, signature, pqc_signature, finalized}, then
@@ -3858,63 +3939,79 @@ static void handleProduceBlock(const char* payload, size_t len) {
     logf_("BLK", "produce_block length overflow");
     return;
   }
-  size_t arenaCap = len * 6 + 32768;
+  logf_("BLK", "produce_block frame len=%u heap=%u largest=%u", (unsigned)len,
+        (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  dumpFrameKeys("BLK", payload, len);
+
+  // local patch (memory): the old code took three contiguous blocks sized from the frame
+  // (arena len*6+32 KiB, hash buffer len*2, output len) which a 20 KB block already could not get.
+  // Now: the output buffer first (heap least fragmented), the parse arena in 4 KB chunks, and the
+  // canonical text streamed straight into SHA-256. Same bytes hashed, same bytes sent.
+  size_t mcap = len + 512;
+  char* mbuf = (char*)malloc(mcap);
   Arena arena;
-  arena.base = (uint8_t*)malloc(arenaCap);
-  if (!arena.base) { logf_("BLK", "arena alloc failed (%u)", (unsigned)arenaCap); return; }
-  arena.cap = arenaCap; arena.used = 0;
+  arena.base = NULL; arena.cap = 0; arena.used = 0;
+  arena.grow = true;
+  size_t ceiling = len * 6 + 32768;
+  arena.budget = ceiling + ceiling / 8;
+  struct BlkCleanup {
+    Arena* a; char** m;
+    ~BlkCleanup() { arenaRelease(a); if (*m) { free(*m); *m = NULL; } }
+  } cleanup = { &arena, &mbuf };
+  if (!mbuf) {
+    logf_("BLK", "output buffer alloc failed (%u bytes, heap %u, largest %u)", (unsigned)mcap,
+          (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+    return;
+  }
   MjParser q; q.p = payload; q.end = payload + len; q.a = &arena; q.fail = false;
   Mj* root = mjParseValue(&q);
   mjSkipWs(&q);
   if (q.fail || !root || root->t != MJ_OBJ || q.p != q.end) {
-    logf_("BLK", "JSON parse failed");
-    free(arena.base);
+    logf_("BLK", "JSON parse failed (%s; arena %u bytes, heap %u, largest %u)",
+          arena.full ? "out of memory" : "invalid JSON", (unsigned)arena.total,
+          (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
     return;
   }
+  logf_("BLK", "parsed: arena %u bytes, heap %u", (unsigned)arena.total, (unsigned)ESP.getFreeHeap());
   Mj* block = NULL;
   for (uint32_t i = 0; i < root->obj.n; i++)
     if (root->obj.kv[i].kl == 5 && memcmp(root->obj.kv[i].k, "block", 5) == 0)
       block = root->obj.kv[i].v;
   if (!block || block->t != MJ_OBJ) {
     logf_("BLK", "no block field");
-    free(arena.base);
     return;
   }
 
   // 1) inject producer_pub (part of the hashed payload!)
   if (!mjObjAppend(block, &arena, "producer_pub", gPubHex)) {
     logf_("BLK", "inject producer_pub failed");
-    free(arena.base);
     return;
   }
 
-  // 2) hash = sha256(canonical(block minus excluded, sorted))
-  size_t hcap = len * 2 + 1024;
-  char* hbuf = (char*)malloc(hcap);
-  if (!hbuf) { free(arena.base); return; }
-  OutBuf ho; ho.p = hbuf; ho.cap = hcap; ho.len = 0; ho.fail = false;
+  // 2) hash = sha256(canonical(block minus excluded, sorted)), streamed
+  mbedtls_sha256_context hc;
+  blkHashStart(&hc);
+  char hb[512];
+  OutBuf ho; ho.p = hb; ho.cap = sizeof(hb); ho.len = 0; ho.fail = false;
+  ho.sink = blkHashSink; ho.sinkCtx = &hc;
   mjEmit(block, &ho, true, true, 0);
-  if (ho.fail) { logf_("BLK", "canonical emit failed"); free(hbuf); free(arena.base); return; }
+  if (!ho.fail && ho.len) blkHashSink(&hc, hb, ho.len);
   uint8_t digest[32];
-  mcxSha256((const uint8_t*)hbuf, ho.len, digest);
+  blkHashFinish(&hc, digest);
+  if (ho.fail) { logf_("BLK", "canonical emit failed"); return; }
   char hashHex[65];
   hexEncode(digest, 32, hashHex);
-  free(hbuf);
 
   // 3) signature over the raw 32-byte hash
   char sig[129];
-  if (!mcxSign(digest, 32, sig)) { logf_("BLK", "sign failed"); free(arena.base); return; }
+  if (!mcxSign(digest, 32, sig)) { logf_("BLK", "sign failed"); return; }
 
   // 4) inject hash + signature, emit full block for transport
   if (!mjObjAppend(block, &arena, "hash", hashHex) ||
       !mjObjAppend(block, &arena, "signature", sig)) {
     logf_("BLK", "inject hash/sig failed");
-    free(arena.base);
     return;
   }
-  size_t mcap = len + 512;
-  char* mbuf = (char*)malloc(mcap);
-  if (!mbuf) { free(arena.base); return; }
   OutBuf mo; mo.p = mbuf; mo.cap = mcap; mo.len = 0; mo.fail = false;
   char prefix[160];
   int pn = snprintf(prefix, sizeof(prefix),
@@ -3923,14 +4020,46 @@ static void handleProduceBlock(const char* payload, size_t len) {
   mjEmit(block, &mo, true, false, 0);
   if (!mo.fail) outCh(&mo, '}');
   if (!mo.fail) {
-    if (wsSend(mbuf, mo.len)) logf_("BLK", "signed block queued hash=%.16s...", hashHex);
+    if (wsSend(mbuf, mo.len)) logf_("BLK", "signed block queued hash=%.16s... (%u bytes)", hashHex, (unsigned)mo.len);
     else logf_("BLK", "signed block not queued; transport down or TX buffer full");
   } else {
     logf_("BLK", "emit failed");
   }
-  free(mbuf);
-  free(arena.base);
 }
+
+// local patch: prove at boot that the streamed hash equals the one-shot hash of the same canonical text
+static void blockHashSelfTest() {
+  static const char sample[] =
+      "{\"b\":[1,2.5,{\"z\":\"\\u00e9\\n\",\"a\":true}],\"a\":\"x\\\"y\",\"hash\":\"zzz\",\"c\":null,\"signature\":\"s\"}";
+  Arena arena;
+  arena.base = NULL; arena.cap = 0; arena.used = 0; arena.grow = true; arena.budget = 16384;
+  MjParser q; q.p = sample; q.end = sample + sizeof(sample) - 1; q.a = &arena; q.fail = false;
+  Mj* root = mjParseValue(&q);
+  bool ok = !q.fail && root && root->t == MJ_OBJ;
+  uint8_t d1[32], d2[32];
+  char buf[256];
+  size_t blen = 0;
+  if (ok) {
+    OutBuf o; o.p = buf; o.cap = sizeof(buf) - 1; o.len = 0; o.fail = false;
+    mjEmit(root, &o, true, true, 0);
+    ok = !o.fail;
+    if (ok) { mcxSha256((const uint8_t*)buf, o.len, d1); blen = o.len; buf[blen] = 0; }
+  }
+  if (ok) {
+    mbedtls_sha256_context hc;
+    blkHashStart(&hc);
+    char tiny[7];
+    OutBuf s; s.p = tiny; s.cap = sizeof(tiny); s.len = 0; s.fail = false;
+    s.sink = blkHashSink; s.sinkCtx = &hc;
+    mjEmit(root, &s, true, true, 0);
+    if (!s.fail && s.len) blkHashSink(&hc, tiny, s.len);
+    blkHashFinish(&hc, d2);
+    ok = !s.fail && memcmp(d1, d2, 32) == 0;
+  }
+  arenaRelease(&arena);
+  logf_("BLK", "hash self-test %s canonical=%s", ok ? "OK" : "FAILED", blen ? buf : "?");
+}
+
 // ======= MESSAGE HANDLING =======
 // MCX81's sparse_to_dense() currently serializes maze cells as JSON booleans
 // (false=open, true=wall). Older/node variants may serialize these as integer
@@ -4003,11 +4132,11 @@ static bool adoptMazeArr(JsonVariantConst arr, int size) {
     }
     const int streamCells = gStreamDim * gStreamDim * gStreamDim;
     if (!ensureMazeCap(streamCells) || !ensureBfsCap(streamCells)) {
-      logf_("MAZE", "alloc failed for %d cells (heap %u)", streamCells,
-            (unsigned)ESP.getFreeHeap());
+      mazeAllocFailed(streamCells);
       clearStreamedMaze();
       return false;
     }
+    gMazeAllocFails = 0;
     gMazeTooBig = false;
     gDim = gStreamDim;
     memcpy(gCells, gStreamCells, (size_t)streamCells);
@@ -4045,10 +4174,10 @@ static bool adoptMazeArr(JsonVariantConst arr, int size) {
   }
   gMazeTooBig = false;
   if (!ensureMazeCap(cells) || !ensureBfsCap(cells)) {
-    logf_("MAZE", "alloc failed for %d cells (heap %u)", cells,
-          (unsigned)ESP.getFreeHeap());
+    mazeAllocFailed(cells);
     return false;
   }
+  gMazeAllocFails = 0;
   gDim = size;
   for (int z = 0; z < size; z++) {
     JsonArrayConst zl = arr[z].as<JsonArrayConst>();
@@ -4196,6 +4325,15 @@ static void resetRoundState(bool newMaze) {
   if (newMaze) gLlmNeedScore = true;
 }
 
+// local patch (diagnostic): print what the node really sent in start/goal when we reject it.
+static void diagDumpVal(const char* name, JsonVariantConst v) {
+  char buf[96];
+  OutBuf o = { buf, sizeof(buf) - 1, 0, false };
+  mjEmit((Mj*)v.rawMj(), &o, false, false, 0);
+  buf[o.len < sizeof(buf) - 1 ? o.len : sizeof(buf) - 1] = 0;
+  logf_("DIAG", "%s = %s%s", name, o.len ? buf : "(missing)", o.fail ? " (truncated)" : "");
+}
+
 static void handleMazeInit(JsonDocument& doc) {
   int size = doc["size"] | 0;
   JsonVariantConst arr = doc["maze"];
@@ -4210,6 +4348,7 @@ static void handleMazeInit(JsonDocument& doc) {
   int8_t nextCur[3], nextGoal[3];
   if (!readMazeCoord(doc["start"].as<JsonArrayConst>(), size, nextCur) ||
       !readMazeCoord(doc["goal"].as<JsonArrayConst>(), size, nextGoal)) {
+    diagDumpVal("maze_init.size", doc["size"]); diagDumpVal("maze_init.start", doc["start"]); diagDumpVal("maze_init.goal", doc["goal"]);   // local patch (diagnostic)
     logf_("MAZE", "maze_init has invalid start/goal coordinates");
     doReconnect("invalid maze_init coordinates");
     return;
@@ -4819,6 +4958,15 @@ static void handleMessage(const char* payload, size_t len) {
   JsonDocument doc;
   DeserializationError err;
   char* redacted = NULL;
+  // local patch (use-after-free fix): the parsed JSON keeps NUMBER values as pointers into the
+  // text it was parsed from, so the redacted copy must live until handleMessage returns.
+  // Upstream freed it right after parsing, and the self-drawn maze path's allocations then
+  // overwrote it before start/goal were read ("invalid start/goal coordinates").
+  struct RedactedGuard {
+    char** p;
+    explicit RedactedGuard(char** pp) : p(pp) {}
+    ~RedactedGuard() { if (*p) { free(*p); *p = NULL; } }
+  } redactedGuard(&redacted);
   size_t mazeStart = 0, mazeEnd = 0;
   if (findMazeSpan(payload, len, &mazeStart, &mazeEnd)) {
     uint8_t* cells = NULL;
@@ -4856,11 +5004,18 @@ static void handleMessage(const char* payload, size_t len) {
   } else {
     err = deserializeJson(doc, payload, len);
   }
-  if (redacted) free(redacted);
   if (err) {
     clearStreamedMaze();
     logf_("RX", "JSON error: %s (len=%u); check the installed WebSockets library frame limit",
           err.c_str(), (unsigned)len);
+    {   // local patch (diagnostic): which message was it?
+      char head[97];
+      size_t hn = len < 96 ? len : 96;
+      for (size_t i = 0; i < hn; i++) head[i] = (payload[i] >= 32 && payload[i] < 127) ? payload[i] : '.';
+      head[hn] = 0;
+      logf_("RX", "frame head: %s", head);
+    }
+    dumpFrameKeys("RX", payload, len);
     return;
   }
   const char* type = doc["type"] | "";
@@ -4977,11 +5132,15 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
       gLastFrameMs = millis();
       gMazeAskDone = false;
       logf_("WS", "connected to %s:%d", gNodeHost, (int)gNodePort);
-      gRegisterSentMs = 0;
-      // sendRegister() hard-gates on a sane clock; if NTP somehow is not
-      // synced yet it holds the register (gRegisterPending) and
-      // ntpWatchdog sends it the moment time is sane. Never register
-      // with a tiny ts: the node calls that "Invalid signature or banned".
+      // No NTP gate on register: a slow or blocked NTP path used to loop
+      // connect/disconnect here for up to 180 s (and never register at all
+      // where UDP 123 is blocked). Register anyway; if the clock is
+      // actually off, the node answers registration_failed, which is
+      // already handled. NTP still runs in the background (ntpWatchdog).
+      if (!gNtpOk && !gNtpDead) {
+        logf_("WS", "NTP not synced yet - registering anyway (node rejects if clock is off)");
+      }
+      if (gNtpDead) logf_("WS", "WARNING: registering with unsynced clock (no NTP) - node may reject timestamp");
       sendRegister();
       break;
     }
@@ -4989,8 +5148,6 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
       bool wasUp = gWsUp;
       gWsUp = false;
       gRegistered = false;
-      gRegisterPending = false;
-      gRegisterSentMs = 0;
       gHasMaze = false;
       gHasGhost = false;
       gAwait = AWAIT_NONE;
@@ -5140,7 +5297,7 @@ static void wsWatchdog(uint32_t now) {
       lastDownLog = now;
       logf_("WS", "link down, library retrying %s:%d/ws (wifi %s, ntp %s)...",
             gNodeHost, (int)gNodePort,
-            WiFi.localIP().toString().c_str(), gNtpOk ? "ok" : "wait");
+            WiFi.localIP().toString().c_str(), gNtpOk ? "ok" : (gNtpDead ? "dead" : "wait"));
     }
   }
 
@@ -5182,29 +5339,25 @@ static void heapWatchdog(uint32_t now) {
 }
 
 static void ntpWatchdog(uint32_t now) {
-  if (ntpSane()) {
-    if (!gNtpOk) logf_("NTP", "synced: %lld", (long long)time(nullptr));
+  time_t t = time(nullptr);
+  if (t > 1600000000) {
+    if (!gNtpOk) logf_("NTP", "synced: %lld", (long long)t);
     gNtpOk = true;
-    if (gRegisterPending && gWsUp && !gRegistered) {
-      logf_("NTP", "clock sane - sending held register");
-      sendRegister();
-    }
     return;
   }
-  gNtpOk = false;
-  if (WiFi.status() != WL_CONNECTED) return;  // SNTP needs the link up
   if (gNtpWaitStartMs == 0) gNtpWaitStartMs = now;
-  // Rotate server sets until one answers. Non-blocking: loop() feeds the
-  // task watchdog every iteration, so waiting here can never stall mining
-  // state or trip the WDT. Registration simply does not happen until the
-  // clock is sane — no banned loop, however long NTP takes.
-  if (gNtpLastTryMs == 0 || (now - gNtpLastTryMs) >= NTP_RETRY_MS) ntpStart();
-  if ((now - gNtpLastLogMs) >= NTP_STATUS_LOG_MS) {
-    gNtpLastLogMs = now;
-    logf_("NTP", "waiting for time sync (epoch=%lld, waited %lus) - "
-                 "not registering until clock is sane; check UDP 123 / router NTP",
-          (long long)time(nullptr),
-          (unsigned long)((now - gNtpWaitStartMs) / 1000));
+  if ((now - gNtpWaitStartMs) > NTP_MAX_WAIT_MS) {
+    // ISOLATED-LAN: no NTP reachable (offline LAN). Rebooting here used to
+    // loop forever; instead proceed WITHOUT time sync and say so loudly.
+    // Registration needs +/-120s-accurate time, so expect the node to
+    // reject registration until the clock is fixed — but transport,
+    // handshake and diagnostics below now work and show the real stage.
+    if (!gNtpDead) {
+      gNtpDead = true;
+      logf_("NTP", "no sync after %lums - proceeding WITHOUT time sync "
+            "(registration needs valid time; fix NTP for mining)",
+            (unsigned long)NTP_MAX_WAIT_MS);
+    }
   }
 }
 // ======= DEFERRED HEAVY WORK (time-sliced) =======
@@ -5475,6 +5628,15 @@ void setup() {
 
   mcxWdtInit();
 
+  // local patch: reserve the per-cell maze buffers (dim <= 18) now, while the heap is still one
+  // clean block, instead of growing them with realloc as the maze grows and fragments the heap.
+  if (!ensureMazeCap(18 * 18 * 18) || !ensureBfsCap(18 * 18 * 18))
+    logf_("BOOT", "maze buffer prealloc failed (heap %u)", (unsigned)ESP.getFreeHeap());
+  else
+    logf_("BOOT", "maze buffers preallocated for 5832 cells (heap %u, largest block %u)",
+          (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  blockHashSelfTest();
+
   WiFi.persistent(false);                // credentials stay in RAM
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);          // watchdog owns reconnection
@@ -5483,7 +5645,7 @@ void setup() {
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   logf_("WIFI", "connecting to %s ...", WIFI_SSID);
 
-  ntpStart();  // SNTP armed now; ntpWatchdog retries/rotates once WiFi is up
+  configTime(0, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
   gNtpWaitStartMs = millis();
   gPhase = PH_WIFI;
 
@@ -5499,8 +5661,8 @@ void setup() {
   // (silence/register/maze/await timeouts) via doReconnect()->disconnect().
   webSocket.setReconnectInterval(WS_RECONNECT_MIN_MS);
   // initial begin happens once in wsEnsureBegun as soon as WiFi is up
-  // AND the NTP clock is sane (registration with a bad clock is rejected
-  // by the node as "Invalid signature or banned")
+  // (NTP gates nothing: registration proceeds without sync and the node
+  // rejects a wrong clock with registration_failed)
 
   logf_("BOOT", "setup complete");
 }
@@ -5513,9 +5675,9 @@ void loop() {
   if (gPhase == PH_WIFI && WiFi.status() == WL_CONNECTED) {
     gPhase = PH_NTP;
     logf_("PHASE", "wifi up -> waiting for NTP");
-  } else if (gPhase == PH_NTP && gNtpOk) {
+  } else if (gPhase == PH_NTP && (gNtpOk || gNtpDead)) {
     gPhase = PH_WS;
-    logf_("PHASE", "ntp synced -> websocket connecting");
+    logf_("PHASE", "ntp ok -> websocket connecting");
   }
 
   wifiWatchdog(now);
