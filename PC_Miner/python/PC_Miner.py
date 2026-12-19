@@ -8,17 +8,70 @@ try:
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 except Exception:
     pass
-import sys, os, re, time, json, base64, hashlib, secrets, random, asyncio, argparse, socket, heapq
-from datetime import datetime
-from collections import deque
-from typing import Any, List, Optional, Tuple
-import websockets
-from cryptography.hazmat.primitives.asymmetric import ec
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
-from concurrent.futures import ThreadPoolExecutor
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-import threading
+
+# WIN-CRASH-VISIBLE-1: a double-clicked miner must never vanish without
+# showing why. Keep the error log beside this script (not in whatever
+# working directory Windows chose) and pause on fatal errors when a
+# real console is attached.
+_SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+_ERROR_LOG = os.path.join(_SCRIPT_DIR, "miner_error.log")
+_INSTALL_CMD = (
+    "py -m pip install websockets==17.4 cryptography==50.0.2 "
+    "argon2-cffi==25.1.0 eth-account==0.14.0 eth-utils==6.0.0 "
+    "pycryptodome==3.24.1"
+    if os.name == "nt" else
+    "python3 -m pip install websockets==17.4 cryptography==50.0.2 "
+    "argon2-cffi==25.1.0 eth-account==0.14.0 eth-utils==6.0.0 "
+    "pycryptodome==3.24.1"
+)
+
+def _pause_before_close():
+    try:
+        if sys.stdin is not None and sys.stdin.isatty():
+            input("\nPress Enter to close...")
+    except Exception:
+        pass
+
+def _report_fatal(exc, context="startup"):
+    import traceback
+    from datetime import datetime as _dt
+    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    print(f"\n[FATAL] PC Miner stopped during {context}: {type(exc).__name__}: {exc}", flush=True)
+    print(detail, flush=True)
+    try:
+        with open(_ERROR_LOG, "a", encoding="utf-8") as _f:
+            _f.write(f"\n=== {_dt.now().isoformat(timespec='seconds')} {context} ===\n")
+            _f.write(f"python: {sys.executable} {sys.version.split()[0]}\n")
+            _f.write(f"script: {os.path.abspath(__file__)}\n")
+            _f.write(f"cwd: {os.getcwd()}\n")
+            _f.write(detail)
+        print(f"Error saved to: {_ERROR_LOG}", flush=True)
+    except Exception as log_exc:
+        print(f"Could not write {_ERROR_LOG}: {log_exc}", flush=True)
+        print("Move the miner folder somewhere writable (for example Downloads or Documents), not Program Files.", flush=True)
+    _pause_before_close()
+
+try:
+    import re, time, json, base64, hashlib, secrets, random, asyncio, argparse, socket, heapq
+    from datetime import datetime
+    from collections import deque
+    from typing import Any, List, Optional, Tuple
+    import websockets
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+    from concurrent.futures import ThreadPoolExecutor
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    import threading
+except ModuleNotFoundError as _dep_exc:
+    print(f"\n[FATAL] Missing Python package: {_dep_exc.name}", flush=True)
+    print("Install the miner packages with this exact command, then run the miner again:", flush=True)
+    print(f"  {_INSTALL_CMD}", flush=True)
+    _report_fatal(_dep_exc, "dependency import")
+    raise SystemExit(1)
+except BaseException as _import_exc:
+    _report_fatal(_import_exc, "startup import")
+    raise SystemExit(1)
 try:
     from pqc_crypto import pqc_keygen, pqc_sign, pqc_verify, PQC_PUB_SIZE, PQC_PRIV_SIZE, PQC_SIG_SIZE
     PQC_AVAILABLE = True
@@ -42,7 +95,12 @@ def _ws_is_open(ws) -> bool:
 
 
 def _derive_key(passphrase: str, salt: bytes) -> bytes:
-    from argon2.low_level import hash_secret_raw, Type
+    try:
+        from argon2.low_level import hash_secret_raw, Type
+    except ModuleNotFoundError as exc:
+        raise RuntimeError(
+            f"Missing Python package: {exc.name}. Install with: {_INSTALL_CMD}"
+        ) from exc
     return hash_secret_raw(secret=passphrase.encode("utf-8"), salt=salt,
                            time_cost=3, memory_cost=65536, parallelism=4,
                            hash_len=32, type=Type.ID)
@@ -293,8 +351,8 @@ def title(t):
         except Exception:
             pass
 
-SETTINGS_FILE = "miner_settings.json"
-MINER_PEERS_FILE = "miner_peers.json"
+SETTINGS_FILE = os.path.join(_SCRIPT_DIR, "miner_settings.json")
+MINER_PEERS_FILE = os.path.join(_SCRIPT_DIR, "miner_peers.json")
 PEER_FAILURE_LIMIT = 5
 PEER_CACHE_MAX = 200
 
@@ -1206,14 +1264,26 @@ def _norm_maze_key(k):
 def load_settings():
     if not os.path.exists(SETTINGS_FILE):
         return dict(DEFAULT_SETTINGS)
-    with open(SETTINGS_FILE, "r") as f:
-        data = json.load(f)
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot read miner settings at {SETTINGS_FILE}: {exc}. "
+            "Move the whole miner folder somewhere writable (Downloads or Documents), not Program Files."
+        ) from exc
     settings = dict(DEFAULT_SETTINGS)
     settings.update(data)
     return settings
 def save_settings(settings):
-    with open(SETTINGS_FILE, "w") as f:
-        json.dump(settings, f, indent=2)
+    try:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(settings, f, indent=2)
+    except OSError as exc:
+        raise RuntimeError(
+            f"Cannot save miner settings at {SETTINGS_FILE}: {exc}. "
+            "Move the whole miner folder somewhere writable (Downloads or Documents), not Program Files, then run it again."
+        ) from exc
     try:
         os.chmod(SETTINGS_FILE, 0o600)
     except Exception:
@@ -6027,7 +6097,21 @@ async def main():
 if __name__ == "__main__":
     _mp.freeze_support()          # CPU-TARGET-3: needed for spawn-based workers in frozen (.exe) builds
     try:
+        # Double-click / Windows Store Python can start in a protected
+        # working directory. Miner data files belong beside the script.
+        os.chdir(_SCRIPT_DIR)
+    except OSError:
+        pass
+    try:
         asyncio.run(main())
     except KeyboardInterrupt:
         print(f"\n{_c(GRN, '[SHUTDOWN] Miner stopped gracefully')}{RST}")
+    except SystemExit as exc:
+        if exc.code not in (None, 0):
+            print(f"\n[FATAL] PC Miner exited with code {exc.code}. See messages above.", flush=True)
+            _pause_before_close()
+        raise
+    except BaseException as exc:
+        _report_fatal(exc, "miner startup/run")
+        sys.exit(1)
     sys.exit(0)

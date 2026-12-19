@@ -1,3 +1,24 @@
+WINDOWS - READ THIS FIRST:
+
+1. Put the whole miner folder somewhere writable, for example Downloads
+   or Documents. Do not run it from Program Files.
+2. Open that folder, click the File Explorer address bar, type cmd, and
+   press Enter. Then run:
+
+   py PC_Miner.py
+
+   Running in a terminal keeps errors visible. Double-clicking also works,
+   and fatal errors now stay open with "Press Enter to close...".
+3. If packages are missing, install them with:
+
+   py -m pip install websockets==17.4 cryptography==50.0.2 argon2-cffi==25.1.0 eth-account==0.14.0 eth-utils==6.0.0 pycryptodome==3.24.1
+
+4. If the miner stops with a fatal error, the full error is saved in
+   miner_error.log in the same folder as PC_Miner.py. Send that file when
+   asking for help. Do not send miner_settings.json - it holds wallet data.
+
+----------------------
+
 HOW TO SET UP THE MINER:
    
 NOTE: save requirements.txt in the same folder as the pc miner file
@@ -10,7 +31,8 @@ RUN:pip install websockets==17.4 cryptography==50.0.2 argon2-cffi==25.1.0 eth-ac
 
 
 
-to activate the miner, RUN: python PC_Miner.py
+to activate the miner, RUN: py PC_Miner.py  (Windows)
+                    or: python3 PC_Miner.py  (Linux/macOS)
    
 input ur password when prompted to, please note down this password as it would be important soon if u ever want to unencrypt the data in miner_settings.json to get the private key.
   
