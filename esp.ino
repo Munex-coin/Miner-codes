@@ -32,7 +32,7 @@
 #define UPTIME_PING_INTERVAL_MS       10000
 #define BALANCE_POLL_MS               30000
 #define NTP_MAX_WAIT_MS               180000
-#define MIN_FREE_HEAP                 40000
+#define MIN_FREE_HEAP                 12000
 #define MAX_MEM_CHALLENGE_BYTES       (64u * 1024u * 1024u)
 #define MAX_CONSECUTIVE_FAILS         5
 
@@ -385,6 +385,10 @@ static const char* mcxStageName(uint32_t st) {
 }
 
 static inline void mcxFeedWdt() { (void)esp_task_wdt_reset(); }
+static void* mcxRealloc(void* p, size_t n) {
+  if (psramFound()) { void* q = heap_caps_realloc(p, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT); if (q) return q; }
+  return heap_caps_realloc(p, n, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
 
 #if !defined(MBEDTLS_ECP_C) || !defined(MBEDTLS_ECDSA_C)
 #error "mbedTLS ECP/ECDSA support is required (not enabled in this ESP-IDF config)"
@@ -3176,14 +3180,14 @@ static bool ensureMazeCap(int cells) {
   if (cells <= gCellsCap && cells <= gSealedCap) return true;
 
   if (cells > gSealedCap) {
-    uint8_t* ns = (uint8_t*)realloc(gSealed, (size_t)cells);
+    uint8_t* ns = (uint8_t*)mcxRealloc(gSealed, (size_t)cells);
     if (!ns) return false;
     memset(ns + gSealedCap, 0, (size_t)(cells - gSealedCap));
     gSealed = ns;
     gSealedCap = cells;
   }
   if (cells > gCellsCap) {
-    uint8_t* nc = (uint8_t*)realloc(gCells, (size_t)cells);
+    uint8_t* nc = (uint8_t*)mcxRealloc(gCells, (size_t)cells);
     if (!nc) return false;
     gCells = nc;
     gCellsCap = cells;
@@ -3195,13 +3199,13 @@ static bool ensureBfsCap(int cells) {
   if (cells <= 0) return false;
   if (cells <= gBfsCap) return true;
 
-  uint8_t* nv = (uint8_t*)realloc(gVis, (size_t)cells);
+  uint8_t* nv = (uint8_t*)mcxRealloc(gVis, (size_t)cells);
   if (!nv) return false;
   gVis = nv;
-  int16_t* np = (int16_t*)realloc(gPar, (size_t)cells * sizeof(int16_t));
+  int16_t* np = (int16_t*)mcxRealloc(gPar, (size_t)cells * sizeof(int16_t));
   if (!np) return false;
   gPar = np;
-  int16_t* nq = (int16_t*)realloc(gQue, (size_t)cells * sizeof(int16_t));
+  int16_t* nq = (int16_t*)mcxRealloc(gQue, (size_t)cells * sizeof(int16_t));
   if (!nq) return false;
   gQue = nq;
   gBfsCap = cells;
@@ -3636,7 +3640,7 @@ static void sendRegister() {
   int n = snprintf(out, sizeof(out),
       "{\"type\":\"register\",\"miner_id\":\"%s\",\"wallet\":\"%s\","
       "\"public_key\":\"%s\",\"signature\":\"%s\",\"timestamp\":%lld,"
-      "\"miner_type\":\"pc\",\"maze_id\":\"%s\",\"block_signing_pub\":\"%s\"}",
+      "\"miner_type\":\"esp\",\"maze_id\":\"%s\",\"block_signing_pub\":\"%s\"}",
       gMinerId, gWallet, gPubHex, sig, (long long)ts, gPubHex, gPubHex);
   if (n <= 0 || n >= (int)sizeof(out)) {
     logf_("REG", "register JSON construction failed");
@@ -3803,6 +3807,7 @@ static void wsBeginCurrent() {
 
 static void wsEnsureBegun() {
   if (gWsBegun) return;
+  if (!gNtpOk) return;
   if (WiFi.status() != WL_CONNECTED) return;
   pickConfiguredNode();
   logf_("WS", "using configured node %s:%d", gNodeHost, (int)gNodePort);
@@ -4969,10 +4974,12 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
       gMazeAskDone = false;
       logf_("WS", "connected to %s:%d", gNodeHost, (int)gNodePort);
 
-      if (!gNtpOk && !gNtpDead) {
-        logf_("WS", "NTP not synced yet - registering anyway (node rejects if clock is off)");
+      if (!gNtpOk) {
+        logf_("WS", "NTP not synced yet - holding register until clock sane");
+        webSocket.disconnect();
+        gWsUp = false;
+        break;
       }
-      if (gNtpDead) logf_("WS", "WARNING: registering with unsynced clock (no NTP) - node may reject timestamp");
       sendRegister();
       break;
     }
@@ -5176,14 +5183,14 @@ static void ntpWatchdog(uint32_t now) {
     return;
   }
   if (gNtpWaitStartMs == 0) gNtpWaitStartMs = now;
-  if ((now - gNtpWaitStartMs) > NTP_MAX_WAIT_MS) {
-
-    if (!gNtpDead) {
-      gNtpDead = true;
-      logf_("NTP", "no sync after %lums - proceeding WITHOUT time sync "
-            "(registration needs valid time; fix NTP for mining)",
-            (unsigned long)NTP_MAX_WAIT_MS);
-    }
+  static uint32_t lastNtpRetry = 0;
+  static int ntpSet = 0;
+  if ((now - gNtpWaitStartMs) > 30000 && (now - lastNtpRetry) > 30000) {
+    lastNtpRetry = now; ntpSet = (ntpSet + 1) % 3;
+    if (ntpSet == 0) configTime(0, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
+    else if (ntpSet == 1) configTime(0, 0, "0.pool.ntp.org", "time.windows.com", "time.apple.com");
+    else configTime(0, 0, "asia.pool.ntp.org", "ntp.aliyun.com", "time.cloudflare.com");
+    logf_("NTP", "still unsynced, rotating NTP servers (set %d); not registering until sane", ntpSet);
   }
 }
 
@@ -5396,7 +5403,9 @@ static void miningTick(uint32_t now) {
 static void identitySelfPrint() {
   logf_("BOOT", "Munex ESP miner - chain=%d node=%s:%d", MCX_CHAIN_ID,
         MCX_NODE_HOST, MCX_NODE_PORT);
-  logf_("BOOT", "heap=%u psram=%u", (unsigned)ESP.getFreeHeap(),
+  logf_("BOOT", "chip=%s cores=%d cpu=%dMHz flash=%u heap=%u psram=%u",
+        ESP.getChipModel(), (int)ESP.getChipCores(), (int)ESP.getCpuFreqMHz(),
+        (unsigned)ESP.getFlashChipSize(), (unsigned)ESP.getFreeHeap(),
         (unsigned)ESP.getFreePsram());
 }
 
@@ -5467,11 +5476,13 @@ void setup() {
 
   mcxWdtInit();
 
-  if (!ensureMazeCap(18 * 18 * 18) || !ensureBfsCap(18 * 18 * 18))
+  int preDim = (psramFound() || ESP.getFreeHeap() > 160000) ? 18 : 12;
+  int preCells = preDim * preDim * preDim;
+  if (!ensureMazeCap(preCells) || !ensureBfsCap(preCells))
     logf_("BOOT", "maze buffer prealloc failed (heap %u)", (unsigned)ESP.getFreeHeap());
   else
-    logf_("BOOT", "maze buffers preallocated for 5832 cells (heap %u, largest block %u)",
-          (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+    logf_("BOOT", "maze buffers preallocated dim=%d cells=%d (heap %u, largest block %u)",
+          preDim, preCells, (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
   blockHashSelfTest();
   mcxFeedWdt();
   mcxStage(STAGE_WIFI_BEGIN);
@@ -5524,7 +5535,7 @@ void loop() {
   if (gPhase == PH_WIFI && WiFi.status() == WL_CONNECTED) {
     gPhase = PH_NTP;
     logf_("PHASE", "wifi up -> waiting for NTP");
-  } else if (gPhase == PH_NTP && (gNtpOk || gNtpDead)) {
+  } else if (gPhase == PH_NTP && gNtpOk) {
     gPhase = PH_WS;
     logf_("PHASE", "ntp ok -> websocket connecting");
   }
