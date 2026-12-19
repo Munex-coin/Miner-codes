@@ -472,7 +472,9 @@ RTC_DATA_ATTR static uint32_t gRtcBoots = 0;
 enum McxStage : uint32_t { STAGE_IDLE=0, STAGE_SETUP=1, STAGE_LLM_INIT=2,
   STAGE_WS_CONNECT=3, STAGE_HANDSHAKE=4, STAGE_RX_MSG=5, STAGE_STREAM_MAZE=6,
   STAGE_LOCAL_GEN=7, STAGE_PRODUCE_BLOCK=8, STAGE_SIGN=9, STAGE_BFS_MOVE=10,
-  STAGE_LLM_SCORE=11, STAGE_CHALLENGE=12, STAGE_POW=13 };
+  STAGE_LLM_SCORE=11, STAGE_CHALLENGE=12, STAGE_POW=13, STAGE_WIFI_BEGIN=14,
+  STAGE_NTP_CFG=15, STAGE_FS_MOUNT=16, STAGE_IDENTITY=17, STAGE_LOOP=18,
+  STAGE_WS_RX=19, STAGE_WS_SEND=20 };
 static bool gSafeMode = false;
 static inline void mcxStage(uint32_t st) { gRtcStage = st; }
 static const char* mcxStageName(uint32_t st) {
@@ -484,9 +486,18 @@ static const char* mcxStageName(uint32_t st) {
     case STAGE_PRODUCE_BLOCK: return "produce-block"; case STAGE_SIGN: return "sign";
     case STAGE_BFS_MOVE: return "bfs/move"; case STAGE_LLM_SCORE: return "llm-score";
     case STAGE_CHALLENGE: return "memory-challenge"; case STAGE_POW: return "pow";
+    case STAGE_WIFI_BEGIN: return "wifi-begin"; case STAGE_NTP_CFG: return "ntp-config";
+    case STAGE_FS_MOUNT: return "littlefs-mount"; case STAGE_IDENTITY: return "identity";
+    case STAGE_LOOP: return "loop"; case STAGE_WS_RX: return "ws-rx";
+    case STAGE_WS_SEND: return "ws-send";
     default: return "?";
   }
 }
+
+// Feed task WDT; safe before subscription (returns error, ignored).
+// RTC breadcrumb does not survive TASK_WDT reset on core 4.0 (live log:
+// stage=idle, boots=1), so risky stages also log to serial BEFORE blocking.
+static inline void mcxFeedWdt() { (void)esp_task_wdt_reset(); }
 
 // ── micro-ecc shim (mbedTLS ECDSA, secp256k1) ─────────────────────────────
 // Drop-in replacement for the micro-ecc API this sketch uses, backed by the
@@ -779,6 +790,7 @@ class WebSocketsClient {
 
   void _tryConnect() {
     mcxStage(STAGE_WS_CONNECT);
+    mcxFeedWdt();
     if (!_client.connect(_host, _port, WS_CONNECT_TIMEOUT_MS)) {
       // Silent retry at the interval: no event, so a down node does not
       // spam the log every 3 s (the watchdog owns stall reporting).
@@ -801,6 +813,7 @@ class WebSocketsClient {
 
   bool _doHandshake() {
     mcxStage(STAGE_HANDSHAKE);
+    mcxFeedWdt();
     uint8_t keyRaw[16];
     for (int i = 0; i < 16; i += 4) {
       uint32_t r = esp_random();
@@ -853,6 +866,7 @@ class WebSocketsClient {
       } else if ((int32_t)(millis() - start) > WS_HANDSHAKE_TIMEOUT_MS) {
         return false;
       } else {
+        mcxFeedWdt();
         delay(1);
       }
     }
@@ -903,6 +917,7 @@ class WebSocketsClient {
       for (size_t i = 0; i < n; i++) chunk[i] = data[off + i] ^ mask[(off + i) & 3];
       if (_client.write(chunk, n) != n) return false;
       off += n;
+      if ((off & 0x3FFF) == 0) mcxFeedWdt();
     }
     return true;
   }
@@ -961,7 +976,9 @@ class WebSocketsClient {
   }
 
   bool _pumpRx() {
+    mcxStage(STAGE_WS_RX);
     while (_client.available() > 0) {
+      mcxFeedWdt();
       if (_rxState == RX_HDR) {
         while (_rxGot < 2 && _client.available() > 0) {
           int c = _client.read();
@@ -3582,6 +3599,7 @@ static int bfsFirstStep(const int8_t s[3], const int8_t g[3], int out[3]) {
   gPar[si] = -1;
   bool found = false;
   while (head < tail) {
+    if ((head & 0x3FF) == 0) mcxFeedWdt();
     int ci = gQue[head++];
     if (ci == gi) { found = true; break; }
     int cz = ci / (gDim * gDim);
@@ -3744,7 +3762,12 @@ static bool llmInit() {
   tokLen = MCX_TOKENIZER_IMAGE_LEN;
 #endif
 
-  if ((!modelBase || !tokBase) && LittleFS.begin(false)) {
+  mcxStage(STAGE_FS_MOUNT);
+  logf_("LLM", "mounting LittleFS for model assets...");
+  bool fsOk = (!modelBase || !tokBase) ? LittleFS.begin(false) : false;
+  mcxFeedWdt();
+  logf_("LLM", "LittleFS mount %s", fsOk ? "ok" : "failed/skipped");
+  if (fsOk) {
     // Never format LittleFS automatically: that could erase model/tokenizer
     // assets after a transient mount error. Mount failures degrade to learner-only mode.
     if (!modelBase) {
@@ -5496,14 +5519,17 @@ static void mcxWdtInit() {
   cfg.idle_core_mask = 0;
   cfg.trigger_panic = true;
   cfg.timeout_ms = WDT_TIMEOUT_S * 1000;
-  if (esp_task_wdt_reconfigure(&cfg) != ESP_OK) esp_task_wdt_init(&cfg);
+  esp_err_t rcfg = esp_task_wdt_reconfigure(&cfg);
+  if (rcfg != ESP_OK) {
+    esp_err_t iinit = esp_task_wdt_init(&cfg);
+    logf_("WDT", "reconfigure=%d init=%d", (int)rcfg, (int)iinit);
+  }
 #else
   (void)esp_task_wdt_init(WDT_TIMEOUT_S, true);   // ignore "already inited"
 #endif
   esp_err_t e = esp_task_wdt_add(NULL);           // subscribe loopTask
-  if (e != ESP_OK && e != ESP_ERR_INVALID_ARG)
-    logf_("WDT", "add failed (%d)", (int)e);
-  logf_("WDT", "task watchdog armed (%ds, panic->reboot)", WDT_TIMEOUT_S);
+  logf_("WDT", "task watchdog armed (%ds, panic->reboot, add=%d)", WDT_TIMEOUT_S, (int)e);
+  mcxFeedWdt();
 }
 
 static void wifiWatchdog(uint32_t now) {
@@ -5525,7 +5551,9 @@ static void wifiWatchdog(uint32_t now) {
     gWifiAttemptMs = now;
     if (gWsUp) doReconnect("wifi lost");
     WiFi.disconnect();
+    mcxStage(STAGE_WIFI_BEGIN);
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    mcxFeedWdt();
     return;
   }
   if (gWifiState == WIFI_ATTEMPT) {
@@ -5953,7 +5981,8 @@ void setup() {
   }
 
   uECC_set_rng(mcxUeccRng);
-
+  mcxStage(STAGE_IDENTITY);
+  logf_("BOOT", "deriving identity...");
   if (!deriveIdentity(nullptr)) {
     logf_("BOOT", "identity failure - halt (fix MCX_PRIVKEY_HEX / micro-ecc secp256k1)");
     while (true) { delay(1000); }
@@ -5969,23 +5998,39 @@ void setup() {
     logf_("BOOT", "maze buffers preallocated for 5832 cells (heap %u, largest block %u)",
           (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
   blockHashSelfTest();
-
+  mcxFeedWdt();
+  mcxStage(STAGE_WIFI_BEGIN);
+  logf_("WIFI", "starting WiFi (mode STA)...");
   WiFi.persistent(false);                // credentials stay in RAM
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);          // watchdog owns reconnection
   gWifiState = WIFI_ATTEMPT;
   gWifiAttemptMs = millis();
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  mcxFeedWdt();
   logf_("WIFI", "connecting to %s ...", WIFI_SSID);
 
+  mcxStage(STAGE_NTP_CFG);
   configTime(0, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
+  mcxFeedWdt();
+  logf_("NTP", "configTime done (sync in background)");
   gNtpWaitStartMs = millis();
   gPhase = PH_WIFI;
 
 #if MCX_HAVE_LLM
   mcxStage(STAGE_LLM_INIT);
-  gLlmReady = gSafeMode ? false : llmInit();
-  if (gSafeMode) logf_("LLM", "disabled by safe mode");
+  if (gSafeMode) { gLlmReady = false; logf_("LLM", "disabled by safe mode"); }
+  else if (!psramFound()) {
+    // No-PSRAM board: model/scratch allocs >64KiB are refused by design,
+    // so llmInit can only fail after a LittleFS mount that has hung/reset
+    // boards. Skip it entirely; learner-only mining starts immediately.
+    gLlmReady = false;
+    logf_("LLM", "no PSRAM - skipping LLM/LittleFS init, learner-only mode");
+  } else {
+    logf_("LLM", "initialising LLM (PSRAM present)...");
+    gLlmReady = llmInit();
+    mcxFeedWdt();
+  }
 #else
   logf_("LLM", "headers not found - learner-only mode");
 #endif
@@ -5999,11 +6044,13 @@ void setup() {
   // (NTP gates nothing: registration proceeds without sync and the node
   // rejects a wrong clock with registration_failed)
 
-  logf_("BOOT", "setup complete");
+  mcxFeedWdt();
+  mcxStage(STAGE_LOOP);
+  logf_("BOOT", "setup complete - entering loop (wifi/ntp/ws in background)");
 }
 
 void loop() {
-  esp_task_wdt_reset();
+  mcxFeedWdt();
   uint32_t now = millis();
 
   // phase progression: WiFi -> NTP -> WS (armed once per transition)
@@ -6020,10 +6067,13 @@ void loop() {
   wsWatchdog(now);
 
   webSocket.loop();
-
+  mcxFeedWdt();
   challengeTick();
+  mcxFeedWdt();
   powTick();
+  mcxFeedWdt();
   miningTick(now);
+  mcxFeedWdt();
   pingTick(now);
   balanceTick(now);
   heapWatchdog(now);
