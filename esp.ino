@@ -116,7 +116,6 @@
 // Needs Tools -> PSRAM enabled; check the BOOT line shows psram > 0.
 // Without PSRAM use MAX_MAZE_DIM 18 / MCX_MAX_GROW_DIM 18.
 #define MAX_MAZE_DIM                  40
-#define MCX_LOCAL_DRAW_MAX_DIM        16  // hybrid: local-draw at/below, node-sent maze above
 // Growth cap (same idea as the PC miner's --max-maze-size): at or above
 // this size the miner keeps moving (stays lottery-eligible: the node needs
 // an accepted move every few blocks) but never steps onto the goal, so the
@@ -181,42 +180,6 @@ class JsonObjectConst;
 class DeserializationError;
 class WebSocketsClient;
 
-struct McxConsensusRng;
-struct McxGenCtx;
-struct uECC_Curve_t;
-typedef const struct uECC_Curve_t* uECC_Curve;
-typedef int (*uECC_RNG_Function)(uint8_t* dest, unsigned size);
-#if !__has_include(<mbedtls/sha256.h>)
-#define MCX_OWN_MBEDTLS_LEGACY 1
-typedef struct {
-  uint32_t state[8];
-  uint64_t total_len;
-  uint8_t buf[64];
-  size_t buf_len;
-} mbedtls_sha256_context;
-static void mbedtls_sha256_init(mbedtls_sha256_context* c);
-static void mbedtls_sha256_free(mbedtls_sha256_context* c);
-static int mbedtls_sha256_starts(mbedtls_sha256_context* c, int is224);
-static int mbedtls_sha256_update(mbedtls_sha256_context* c, const unsigned char* in, size_t len);
-static int mbedtls_sha256_finish(mbedtls_sha256_context* c, unsigned char out[32]);
-static int mbedtls_sha256_starts_ret(mbedtls_sha256_context* c, int is224);
-static int mbedtls_sha256_update_ret(mbedtls_sha256_context* c, const unsigned char* in, size_t len);
-static int mbedtls_sha256_finish_ret(mbedtls_sha256_context* c, unsigned char out[32]);
-#if !__has_include(<mbedtls/sha1.h>)
-static int mbedtls_sha1(const unsigned char* in, size_t len, unsigned char out[20]);
-static int mbedtls_sha1_ret(const unsigned char* in, size_t len, unsigned char out[20]);
-#endif
-#if !__has_include(<mbedtls/base64.h>)
-static int mbedtls_base64_encode(unsigned char* dst, size_t dlen, size_t* olen,
-                                 const unsigned char* src, size_t slen);
-static int mbedtls_base64_decode(unsigned char* dst, size_t dlen, size_t* olen,
-                                 const unsigned char* src, size_t slen);
-#endif
-#ifndef MBEDTLS_ERR_ENTROPY_SOURCE_FAILED
-#define MBEDTLS_ERR_ENTROPY_SOURCE_FAILED (-0x003C)
-#endif
-#endif
-
 #if !defined(ARDUINO_ARCH_ESP32)
 #error "esp_miner.ino targets ESP32 / ESP32-S3 boards."
 #endif
@@ -226,10 +189,8 @@ static int mbedtls_base64_decode(unsigned char* dst, size_t dlen, size_t* olen,
 #include <stdlib.h>
 #include <Preferences.h>
 #include <WiFi.h>
-#if __has_include(<mbedtls/sha256.h>)
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
-#endif
 // No third-party libraries: WebSockets, JSON and secp256k1 are implemented
 // in this file (see the shims below) on top of the ESP32 Arduino core and
 // ESP-IDF (WiFiClient, mbedTLS). Nothing to download.
@@ -252,24 +213,14 @@ static int mbedtls_base64_decode(unsigned char* dst, size_t dlen, size_t* olen,
 #endif
 #include <LittleFS.h>
 #include <time.h>
-#if __has_include(<mbedtls/sha256.h>)
 #include <mbedtls/sha256.h>
-#endif
-#if __has_include(<mbedtls/base64.h>)
 #include <mbedtls/base64.h>
-#endif
 #include <mbedtls/version.h>
 #include <mbedtls/ecp.h>
-#if __has_include(<mbedtls/ecdsa.h>)
 #include <mbedtls/ecdsa.h>
-#endif
 #include <mbedtls/bignum.h>
-#if __has_include(<mbedtls/entropy.h>)
 #include <mbedtls/entropy.h>
-#endif
-#if __has_include(<mbedtls/sha1.h>)
 #include <mbedtls/sha1.h>
-#endif
 #include <esp_heap_caps.h>
 // The task-watchdog API exists in both Arduino-ESP32 2.x and 3.x. Include its
 // header for both; only the configuration/reconfigure API is version-gated.
@@ -283,181 +234,6 @@ static int mbedtls_base64_decode(unsigned char* dst, size_t dlen, size_t* olen,
 #include <esp_system.h>
 #endif
 
-#if defined(MCX_OWN_MBEDTLS_LEGACY)
-
-extern "C" {
-int mbedtls_ecdsa_sign(mbedtls_ecp_group* grp, mbedtls_mpi* r, mbedtls_mpi* s,
-                       const mbedtls_mpi* d, const unsigned char* buf, size_t blen,
-                       int (*f_rng)(void*, unsigned char*, size_t), void* p_rng);
-int mbedtls_ecdsa_verify(mbedtls_ecp_group* grp, const unsigned char* buf, size_t blen,
-                         const mbedtls_ecp_point* Q, const mbedtls_mpi* r,
-                         const mbedtls_mpi* s);
-}
-#endif
-#if defined(MCX_OWN_MBEDTLS_LEGACY)
-
-#include <string.h>
-static uint32_t mcx_rotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
-static void mcx_sha256_block(uint32_t st[8], const uint8_t* p) {
-  static const uint32_t K[64] = {
-    0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
-    0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
-    0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
-    0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
-    0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
-    0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
-    0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
-    0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
-  uint32_t w[64];
-  for (int i = 0; i < 16; i++)
-    w[i] = ((uint32_t)p[i*4] << 24) | ((uint32_t)p[i*4+1] << 16) | ((uint32_t)p[i*4+2] << 8) | p[i*4+3];
-  for (int i = 16; i < 64; i++) {
-    uint32_t s0 = mcx_rotr32(w[i-15],7) ^ mcx_rotr32(w[i-15],18) ^ (w[i-15] >> 3);
-    uint32_t s1 = mcx_rotr32(w[i-2],17) ^ mcx_rotr32(w[i-2],19) ^ (w[i-2] >> 10);
-    w[i] = w[i-16] + s0 + w[i-7] + s1;
-  }
-  uint32_t a=st[0],b=st[1],c=st[2],d=st[3],e=st[4],f=st[5],g=st[6],h=st[7];
-  for (int i = 0; i < 64; i++) {
-    uint32_t S1 = mcx_rotr32(e,6) ^ mcx_rotr32(e,11) ^ mcx_rotr32(e,25);
-    uint32_t ch = (e & f) ^ (~e & g);
-    uint32_t t1 = h + S1 + ch + K[i] + w[i];
-    uint32_t S0 = mcx_rotr32(a,2) ^ mcx_rotr32(a,13) ^ mcx_rotr32(a,22);
-    uint32_t mj = (a & b) ^ (a & c) ^ (b & c);
-    uint32_t t2 = S0 + mj;
-    h=g; g=f; f=e; e=d+t1; d=c; c=b; b=a; a=t1+t2;
-  }
-  st[0]+=a; st[1]+=b; st[2]+=c; st[3]+=d; st[4]+=e; st[5]+=f; st[6]+=g; st[7]+=h;
-}
-static void mbedtls_sha256_init(mbedtls_sha256_context* c) { memset(c, 0, sizeof(*c)); }
-static void mbedtls_sha256_free(mbedtls_sha256_context* c) { memset(c, 0, sizeof(*c)); }
-static int mbedtls_sha256_starts(mbedtls_sha256_context* c, int is224) {
-  (void)is224;
-  static const uint32_t H0[8] = {0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,
-                                 0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
-  memcpy(c->state, H0, sizeof(H0)); c->total_len = 0; c->buf_len = 0;
-  return 0;
-}
-static int mbedtls_sha256_update(mbedtls_sha256_context* c, const unsigned char* in, size_t len) {
-  c->total_len += len;
-  while (len > 0) {
-    size_t take = 64 - c->buf_len; if (take > len) take = len;
-    memcpy(c->buf + c->buf_len, in, take); c->buf_len += take; in += take; len -= take;
-    if (c->buf_len == 64) { mcx_sha256_block(c->state, c->buf); c->buf_len = 0; }
-  }
-  return 0;
-}
-static int mbedtls_sha256_finish(mbedtls_sha256_context* c, unsigned char out[32]) {
-  uint64_t bits = c->total_len * 8;
-  uint8_t pad = 0x80;
-
-  size_t save_len = c->buf_len;
-  c->buf[c->buf_len++] = pad;
-  if (c->buf_len > 56) {
-    while (c->buf_len < 64) c->buf[c->buf_len++] = 0;
-    mcx_sha256_block(c->state, c->buf); c->buf_len = 0;
-  }
-  while (c->buf_len < 56) c->buf[c->buf_len++] = 0;
-  for (int i = 7; i >= 0; i--) c->buf[c->buf_len++] = (uint8_t)(bits >> (i * 8));
-  mcx_sha256_block(c->state, c->buf);
-  (void)save_len;
-  for (int i = 0; i < 8; i++) {
-    out[i*4] = (uint8_t)(c->state[i] >> 24); out[i*4+1] = (uint8_t)(c->state[i] >> 16);
-    out[i*4+2] = (uint8_t)(c->state[i] >> 8); out[i*4+3] = (uint8_t)c->state[i];
-  }
-  return 0;
-}
-static int mbedtls_sha256_starts_ret(mbedtls_sha256_context* c, int is224) { return mbedtls_sha256_starts(c, is224); }
-static int mbedtls_sha256_update_ret(mbedtls_sha256_context* c, const unsigned char* in, size_t len) { return mbedtls_sha256_update(c, in, len); }
-static int mbedtls_sha256_finish_ret(mbedtls_sha256_context* c, unsigned char out[32]) { return mbedtls_sha256_finish(c, out); }
-#if !__has_include(<mbedtls/sha1.h>)
-
-static int mbedtls_sha1(const unsigned char* in, size_t len, unsigned char out[20]) {
-  uint32_t h[5] = {0x67452301,0xEFCDAB89,0x98BADCFE,0x10325476,0xC3D2E1F0};
-  uint64_t bits = (uint64_t)len * 8;
-  size_t padded = ((len + 9 + 63) / 64) * 64;
-  for (size_t off = 0; off < padded; off += 64) {
-    uint32_t w[80];
-    for (int i = 0; i < 16; i++) {
-      uint32_t v = 0;
-      for (int j = 0; j < 4; j++) {
-        size_t idx = off + i * 4 + j; uint8_t byte;
-        if (idx < len) byte = in[idx];
-        else if (idx == len) byte = 0x80;
-        else if (idx >= padded - 8) byte = (uint8_t)(bits >> ((padded - 1 - idx) * 8));
-        else byte = 0;
-        v = (v << 8) | byte;
-      }
-      w[i] = v;
-    }
-    for (int i = 16; i < 80; i++) { uint32_t x = w[i-3]^w[i-8]^w[i-14]^w[i-16]; w[i] = (x << 1) | (x >> 31); }
-    uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4];
-    for (int i = 0; i < 80; i++) {
-      uint32_t f, k;
-      if (i < 20) { f = (b & c) | (~b & d); k = 0x5A827999; }
-      else if (i < 40) { f = b ^ c ^ d; k = 0x6ED9EBA1; }
-      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDC; }
-      else { f = b ^ c ^ d; k = 0xCA62C1D6; }
-      uint32_t t = ((a << 5) | (a >> 27)) + f + e + k + w[i];
-      e=d; d=c; c=(b << 30) | (b >> 2); b=a; a=t;
-    }
-    h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e;
-  }
-  for (int i = 0; i < 5; i++) {
-    out[i*4]=(uint8_t)(h[i]>>24); out[i*4+1]=(uint8_t)(h[i]>>16);
-    out[i*4+2]=(uint8_t)(h[i]>>8); out[i*4+3]=(uint8_t)h[i];
-  }
-  return 0;
-}
-static int mbedtls_sha1_ret(const unsigned char* in, size_t len, unsigned char out[20]) { return mbedtls_sha1(in, len, out); }
-#endif
-#if !__has_include(<mbedtls/base64.h>)
-
-static int mbedtls_base64_encode(unsigned char* dst, size_t dlen, size_t* olen,
-                                        const unsigned char* src, size_t slen) {
-  static const char* T = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-  size_t need = ((slen + 2) / 3) * 4;
-  *olen = need;
-  if (dlen < need + 1) return -1;
-  size_t o = 0;
-  for (size_t i = 0; i < slen; i += 3) {
-    uint32_t v = (uint32_t)src[i] << 16;
-    if (i + 1 < slen) v |= (uint32_t)src[i+1] << 8;
-    if (i + 2 < slen) v |= src[i+2];
-    dst[o++] = (unsigned char)T[(v >> 18) & 63];
-    dst[o++] = (unsigned char)T[(v >> 12) & 63];
-    dst[o++] = (unsigned char)(i + 1 < slen ? T[(v >> 6) & 63] : '=');
-    dst[o++] = (unsigned char)(i + 2 < slen ? T[v & 63] : '=');
-  }
-  dst[o] = 0;
-  return 0;
-}
-static int mbedtls_base64_decode(unsigned char* dst, size_t dlen, size_t* olen,
-                                        const unsigned char* src, size_t slen) {
-  auto val = [](unsigned char ch) -> int {
-    if (ch >= 'A' && ch <= 'Z') return ch - 'A';
-    if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
-    if (ch >= '0' && ch <= '9') return ch - '0' + 52;
-    if (ch == '+') return 62;
-    if (ch == '/') return 63;
-    return -1;
-  };
-  size_t o = 0; int acc = 0, nbits = 0;
-  for (size_t i = 0; i < slen; i++) {
-    unsigned char ch = src[i];
-    if (ch == '=' || ch == '\n' || ch == '\r' || ch == ' ' || ch == '\t') continue;
-    int v = val(ch); if (v < 0) return -1;
-    acc = (acc << 6) | v; nbits += 6;
-    if (nbits >= 8) {
-      nbits -= 8;
-      if (o >= dlen) return -1;
-      dst[o++] = (unsigned char)(acc >> nbits);
-    }
-  }
-  *olen = o;
-  return 0;
-}
-#endif
-#endif
 // ── micro-ecc shim (mbedTLS ECDSA, secp256k1) ─────────────────────────────
 // Drop-in replacement for the micro-ecc API this sketch uses, backed by the
 // mbedTLS that ships with ESP-IDF. No third-party library needed.
@@ -2039,263 +1815,6 @@ static void keccak256(const uint8_t* in, size_t n, uint8_t out[32]) {
 
 // ── secp256k1 signing (micro-ecc) ───────────────────────────────────────────
 static uint8_t gPriv[32];   // declared early: mcxSign below needs it
-
-struct McxConsensusRng {
-  uint8_t seed[64];
-  size_t seedLen;
-  uint64_t counter;
-};
-static uint32_t mcxRandbelow(McxConsensusRng* r, uint32_t upper) {
-
-  uint32_t rem = 1 % upper;
-  for (int i = 0; i < 256; i++) rem = (uint32_t)(((uint64_t)rem * 2) % upper);
-  for (;;) {
-    uint8_t in[11 + 64 + 8];
-    memcpy(in, "MCXPOGRNGV1", 11);
-    memcpy(in + 11, r->seed, r->seedLen);
-    uint64_t c = r->counter++;
-    for (int i = 0; i < 8; i++) in[11 + r->seedLen + i] = (uint8_t)(c >> (56 - 8 * i));
-    uint8_t v[32];
-    keccak256(in, 11 + r->seedLen + 8, v);
-    if (rem != 0) {
-
-      uint8_t lim[32];
-      memset(lim, 0xFF, 32);
-      uint32_t borrow = rem - 1;
-      for (int i = 31; i >= 0 && borrow; i--) {
-        uint32_t sub = borrow & 0xFF;
-        borrow >>= 8;
-        if (lim[i] < sub) { lim[i] = (uint8_t)(lim[i] + 256 - sub); borrow += 1; }
-        else lim[i] = (uint8_t)(lim[i] - sub);
-      }
-      if (memcmp(v, lim, 32) >= 0) continue;
-    }
-    uint32_t mod = 0;
-    for (int i = 0; i < 32; i++) mod = (uint32_t)(((uint64_t)mod * 256 + v[i]) % upper);
-    return mod;
-  }
-}
-struct McxGenCtx {
-  uint8_t* cells;
-  uint8_t* vis;
-  uint16_t* que;
-  int size;
-  McxConsensusRng rng;
-  uint32_t yieldCtr;
-};
-static inline int mcxGenIdx(const McxGenCtx* g, int x, int y, int z) {
-  return (z * g->size + y) * g->size + x;
-}
-static void mcxGenYield(McxGenCtx* g) {
-  if ((++g->yieldCtr & 0xFF) == 0) {
-#if defined(ARDUINO_ARCH_ESP32)
-    esp_task_wdt_reset();
-    delay(1);
-#endif
-  }
-}
-static void mcxGenCarve(McxGenCtx* g, int x0, int y0, int z0, int x1, int y1, int z1) {
-  int width = x1 - x0, depth = y1 - y0, height = z1 - z0;
-  int mn = width < depth ? width : depth;
-  if (height < mn) mn = height;
-  if (mn <= 2) {
-    for (int z = z0; z < z1; z++)
-      for (int y = y0; y < y1; y++)
-        for (int x = x0; x < x1; x++) g->cells[mcxGenIdx(g, x, y, z)] = 0;
-    return;
-  }
-  int axis = 0, maxDim = width;
-  if (depth > maxDim) { axis = 1; maxDim = depth; }
-  if (height > maxDim) { axis = 2; }
-  int bounds[3][2] = {{x0, x1}, {y0, y1}, {z0, z1}};
-  int low = bounds[axis][0], high = bounds[axis][1];
-  int split = (int)mcxRandbelow(&g->rng, (uint32_t)(high - low - 2)) + low + 1;
-  int a[3][2], b[3][2];
-  memcpy(a, bounds, sizeof(a));
-  memcpy(b, bounds, sizeof(b));
-  a[axis][1] = split;
-  b[axis][0] = split + 1;
-  mcxGenCarve(g, a[0][0], a[1][0], a[2][0], a[0][1], a[1][1], a[2][1]);
-  mcxGenCarve(g, b[0][0], b[1][0], b[2][0], b[0][1], b[1][1], b[2][1]);
-  int passage[3];
-  passage[0] = (int)mcxRandbelow(&g->rng, (uint32_t)(x1 - x0)) + x0;
-  passage[1] = (int)mcxRandbelow(&g->rng, (uint32_t)(y1 - y0)) + y0;
-  passage[2] = (int)mcxRandbelow(&g->rng, (uint32_t)(z1 - z0)) + z0;
-  passage[axis] = split;
-  g->cells[mcxGenIdx(g, passage[0], passage[1], passage[2])] = 0;
-  passage[axis] += 1;
-  g->cells[mcxGenIdx(g, passage[0], passage[1], passage[2])] = 0;
-}
-
-static int mcxGenBfs(McxGenCtx* g, int startIdx, int blockedIdx) {
-  int size = g->size, cells = size * size * size;
-  memset(g->vis, 0, (size_t)cells);
-  int head = 0, tail = 0;
-  g->que[tail++] = (uint16_t)startIdx;
-  g->vis[startIdx] = 1;
-  static const int8_t D[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
-  while (head < tail) {
-    int ci = g->que[head++];
-    int cz = ci / (size * size), rem = ci % (size * size);
-    int cy = rem / size, cx = rem % size;
-    for (int d = 0; d < 6; d++) {
-      int nx = cx + D[d][0], ny = cy + D[d][1], nz = cz + D[d][2];
-      if (nx < 0 || ny < 0 || nz < 0 || nx >= size || ny >= size || nz >= size) continue;
-      int ni = mcxGenIdx(g, nx, ny, nz);
-      if (ni == blockedIdx || g->vis[ni] || g->cells[ni]) continue;
-      g->vis[ni] = 1;
-      g->que[tail++] = (uint16_t)ni;
-    }
-  }
-  return tail;
-}
-static bool mcxGenConnected(McxGenCtx* g, int totalOpen) {
-  return mcxGenBfs(g, 0, -1) == totalOpen;
-}
-
-static bool mcxGenTryWall(McxGenCtx* g, int x, int y, int z) {
-  mcxGenYield(g);
-  int size = g->size;
-  static const int8_t D[6][3] = {{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
-  int nbrs[6], nn = 0;
-  for (int d = 0; d < 6; d++) {
-    int nx = x + D[d][0], ny = y + D[d][1], nz = z + D[d][2];
-    if (nx < 0 || ny < 0 || nz < 0 || nx >= size || ny >= size || nz >= size) continue;
-    int ni = mcxGenIdx(g, nx, ny, nz);
-    if (!g->cells[ni]) nbrs[nn++] = ni;
-  }
-  if (nn == 0) return false;
-  if (nn > 1) {
-
-    int parent[6];
-    for (int i = 0; i < nn; i++) parent[i] = i;
-
-    int dirs[6], nd = 0;
-    for (int d = 0; d < 6; d++) {
-      int nx = x + D[d][0], ny = y + D[d][1], nz = z + D[d][2];
-      if (nx < 0 || ny < 0 || nz < 0 || nx >= size || ny >= size || nz >= size) continue;
-      if (!g->cells[mcxGenIdx(g, nx, ny, nz)]) dirs[nd++] = d;
-    }
-    for (int i = 0; i < nd; i++) {
-      for (int j = i + 1; j < nd; j++) {
-        int ux = D[dirs[i]][0], uy = D[dirs[i]][1], uz = D[dirs[i]][2];
-        int vx = D[dirs[j]][0], vy = D[dirs[j]][1], vz = D[dirs[j]][2];
-        if (ux == -vx && uy == -vy && uz == -vz) continue;
-        int dx = x + ux + vx, dy = y + uy + vy, dz = z + uz + vz;
-        if (dx < 0 || dy < 0 || dz < 0 || dx >= size || dy >= size || dz >= size) continue;
-        if (g->cells[mcxGenIdx(g, dx, dy, dz)]) continue;
-        int ri = i, rj = j;
-        while (parent[ri] != ri) ri = parent[ri];
-        while (parent[rj] != rj) rj = parent[rj];
-        if (ri != rj) parent[ri] = rj;
-      }
-    }
-    int r0 = 0;
-    while (parent[r0] != r0) r0 = parent[r0];
-    bool linked = true;
-    for (int i = 0; i < nd; i++) {
-      int ri = i;
-      while (parent[ri] != ri) ri = parent[ri];
-      if (ri != r0) { linked = false; break; }
-    }
-    if (!linked) {
-    int ci = mcxGenIdx(g, x, y, z);
-    mcxGenBfs(g, nbrs[0], ci);
-    for (int i = 1; i < nn; i++)
-      if (!g->vis[nbrs[i]]) return false;
-    }
-  }
-  g->cells[mcxGenIdx(g, x, y, z)] = 1;
-  return true;
-}
-
-static uint8_t* mcxGenerateMazeLocal(const char* seedHex, int size, int densityPpm) {
-  if (!seedHex || size < 5 || size > MAX_MAZE_DIM) return NULL;
-  size_t hexLen = strlen(seedHex);
-  if (hexLen == 0 || hexLen % 2 != 0 || hexLen > 128) return NULL;
-  McxGenCtx g;
-  memset(&g, 0, sizeof(g));
-  g.size = size;
-  g.rng.seedLen = hexLen / 2;
-  for (size_t i = 0; i < g.rng.seedLen; i++) {
-    int hi = hexNib(seedHex[i * 2]), lo = hexNib(seedHex[i * 2 + 1]);
-    if (hi < 0 || lo < 0) return NULL;
-    g.rng.seed[i] = (uint8_t)((hi << 4) | lo);
-  }
-  int cells = size * size * size;
-  g.cells = (uint8_t*)malloc((size_t)cells);
-  g.vis = (uint8_t*)malloc((size_t)cells);
-  g.que = (uint16_t*)malloc((size_t)cells * sizeof(uint16_t));
-  uint16_t* openList = (uint16_t*)malloc((size_t)cells * sizeof(uint16_t));
-  if (!g.cells || !g.vis || !g.que || !openList) {
-    free(g.cells); free(g.vis); free(g.que); free(openList);
-    return NULL;
-  }
-  memset(g.cells, 1, (size_t)cells);
-  mcxGenCarve(&g, 0, 0, 0, size, size, size);
-  g.cells[0] = 0;
-  g.cells[cells - 1] = 0;
-  int totalOpen = 0;
-  for (int i = 0; i < cells; i++) if (!g.cells[i]) totalOpen++;
-  if (!mcxGenConnected(&g, totalOpen)) {
-    memset(g.cells, 0, (size_t)cells);
-    totalOpen = cells;
-  }
-  double densityRatio = densityPpm / 1000000.0;
-  if (densityRatio < 0.25) densityRatio = 0.25;
-  if (densityRatio > 0.90) densityRatio = 0.90;
-  int nOpen = 0;
-  for (int z = 0; z < size; z++)
-    for (int y = 0; y < size; y++)
-      for (int x = 0; x < size; x++) {
-        if (g.cells[mcxGenIdx(&g, x, y, z)]) continue;
-        if ((x == 0 && y == 0 && z == 0) ||
-            (x == size - 1 && y == size - 1 && z == size - 1)) continue;
-        openList[nOpen++] = (uint16_t)mcxGenIdx(&g, x, y, z);
-      }
-  for (int i = nOpen - 1; i > 0; i--) {
-    int j = (int)mcxRandbelow(&g.rng, (uint32_t)(i + 1));
-    uint16_t t = openList[i]; openList[i] = openList[j]; openList[j] = t;
-    mcxGenYield(&g);
-  }
-  int extra = (int)(nOpen * densityRatio);
-  for (int i = 0; i < extra; i++) {
-    int ci = openList[i];
-    int cz = ci / (size * size), rem = ci % (size * size);
-    if (mcxGenTryWall(&g, rem % size, rem / size, cz)) totalOpen--;
-  }
-  for (int axis = 0; axis < 3; axis++) {
-    for (int a = 0; a < size; a++) {
-      for (int b = 0; b < size; b++) {
-        int run = 0;
-        for (int c = 0; c < size; c++) {
-          int coords[3];
-          coords[axis] = c;
-          coords[(axis + 1) % 3] = a;
-          coords[(axis + 2) % 3] = b;
-          int x = coords[0], y = coords[1], z = coords[2];
-          if (!g.cells[mcxGenIdx(&g, x, y, z)]) {
-            run++;
-            if (run >= 2 && mcxRandbelow(&g.rng, 100) < 95) {
-              if (!((x == 0 && y == 0 && z == 0) ||
-                    (x == size - 1 && y == size - 1 && z == size - 1))) {
-                if (mcxGenTryWall(&g, x, y, z)) totalOpen--;
-              }
-              run = 0;
-            }
-          } else {
-            run = 0;
-          }
-        }
-      }
-    }
-  }
-  if (!mcxGenConnected(&g, totalOpen)) memset(g.cells, 0, (size_t)cells);
-  free(g.vis);
-  free(g.que);
-  free(openList);
-  return g.cells;
-}
 
 static int mcxUeccRng(uint8_t* dest, unsigned size) {
   for (unsigned i = 0; i < size; i++) dest[i] = (uint8_t)(esp_random() & 0xFF);
@@ -3988,7 +3507,7 @@ static void doReconnect(const char* why) {
 // root (setInsecure): the sketch ships no CA bundle to download.
 // Bounded by the HTTPClient timeout (5 s).
 static bool fetchRegistryNodeIdx(uint8_t idx) {
-#if !MCX_REGISTRY_ENABLED || !__has_include(<mbedtls/sha256.h>)
+#if !MCX_REGISTRY_ENABLED
   (void)idx;
   return false;
 #else
@@ -4310,72 +3829,6 @@ static bool adoptMazeArr(JsonVariantConst arr, int size) {
   return true;
 }
 
-
-static void sendMinerDrawing(bool drawing, int size) {
-  char out[320];
-  int n = snprintf(out, sizeof(out),
-      "{\"type\":\"miner_drawing\",\"miner_id\":\"%s\",\"maze_id\":\"%s\","
-      "\"size\":%d,\"drawing\":%s}",
-      gMinerId, gPubHex, size, drawing ? "true" : "false");
-  if (n > 0 && n < (int)sizeof(out)) wsSend(out, (size_t)n);
-}
-
-static uint32_t gLocalGenOk = 0, gLocalGenMismatch = 0, gLocalGenFail = 0;
-static bool trySelfDrawMaze(int size, const char* seedHex, int densityPpm,
-                            const char* mazeRoot, const char* where) {
-  if (size > MCX_LOCAL_DRAW_MAX_DIM) {
-    logf_("LOCAL-GEN", "%s size=%d above local-draw ceiling %d, using node-sent maze",
-          where, size, MCX_LOCAL_DRAW_MAX_DIM);
-    return false;
-  }
-  if (!seedHex || !*seedHex || !mazeRoot || strlen(mazeRoot) != 64) return false;
-  if (size < 5) return false;
-  sendMinerDrawing(true, size);
-  uint32_t t0 = millis();
-  uint8_t* cells = mcxGenerateMazeLocal(seedHex, size, densityPpm);
-  sendMinerDrawing(false, size);
-  if (!cells) {
-    gLocalGenFail++;
-    logf_("LOCAL-GEN", "%s size=%d generation failed/OOM, using node-sent maze", where, size);
-    return false;
-  }
-  int ncells = size * size * size;
-  uint8_t root[32];
-  keccak256(cells, (size_t)ncells, root);
-  char rootHex[65];
-  hexEncode(root, 32, rootHex);
-  bool match = true;
-  for (int i = 0; i < 64; i++) {
-    char a = rootHex[i], b = mazeRoot[i];
-    if (b >= 'A' && b <= 'F') b = (char)(b - 'A' + 'a');
-    if (a != b) { match = false; break; }
-  }
-  if (!match) {
-    gLocalGenMismatch++;
-    logf_("LOCAL-GEN", "%s size=%d root MISMATCH local=%.12s node=%.12s, using node-sent maze",
-          where, size, rootHex, mazeRoot);
-    free(cells);
-    return false;
-  }
-  if (!ensureMazeCap(ncells) || !ensureBfsCap(ncells)) {
-    gLocalGenFail++;
-    free(cells);
-    logf_("LOCAL-GEN", "%s size=%d alloc failed, using node-sent maze", where, size);
-    return false;
-  }
-  gMazeTooBig = false;
-  gDim = size;
-  memcpy(gCells, cells, (size_t)ncells);
-  free(cells);
-  clearStreamedMaze();
-  gLocalGenOk++;
-  logf_("LOCAL-GEN", "%s size=%d root MATCH %.12s took %lums, using LOCAL maze (ok=%lu mismatch=%lu fail=%lu)",
-        where, size, rootHex, (unsigned long)(millis() - t0),
-        (unsigned long)gLocalGenOk, (unsigned long)gLocalGenMismatch,
-        (unsigned long)gLocalGenFail);
-  return true;
-}
-
 // Read a coordinate triple without narrowing or wrapping malformed JSON values
 // into int8_t. Maze dimensions are <= MAX_MAZE_DIM, so accepted values fit.
 static bool readMazeCoord(JsonArrayConst a, int size, int8_t out[3]) {
@@ -4459,10 +3912,8 @@ static void resetRoundState(bool newMaze) {
 static void handleMazeInit(JsonDocument& doc) {
   int size = doc["size"] | 0;
   JsonVariantConst arr = doc["maze"];
-  bool selfDrawn = trySelfDrawMaze(size, doc["seed_hex"] | (const char*)"",
-      doc["density_ppm"] | 500000, doc["maze_root"] | (const char*)"", "maze_init");
-  if (!selfDrawn && arr.isNull() && !gStreamValid) { logf_("MAZE", "maze_init missing maze"); doReconnect("maze_init missing maze"); return; }
-  if (!selfDrawn && !adoptMazeArr(arr, size)) {
+  if (arr.isNull()) { logf_("MAZE", "maze_init missing maze"); doReconnect("maze_init missing maze"); return; }
+  if (!adoptMazeArr(arr, size)) {
     if (gMazeTooBig) waitForSupportedMaze("maze_init");
     else doReconnect("bad maze_init");
     return;
@@ -4499,10 +3950,7 @@ static void handleMazeState(JsonDocument& doc) {
   if (st.isNull()) { logf_("SYNC", "maze_state without state"); gAwait = AWAIT_NONE; return; }
   JsonVariantConst arr = st["maze"];
   int size = st["size"] | 0;
-  bool selfDrawn = trySelfDrawMaze(size, st["seed_hex"] | (const char*)"",
-      st["walldensityppm"] | 500000, st["mazeroot"] | (const char*)"", "maze_state");
-  if (selfDrawn) applyWallList(st["sealed_walls"].as<JsonVariantConst>(), 1, "sealed");
-  if (!selfDrawn && ((arr.isNull() && !gStreamValid) || !adoptMazeArr(arr, size))) {
+  if (arr.isNull() || !adoptMazeArr(arr, size)) {
     gAwait = AWAIT_NONE;
     if (gMazeTooBig) waitForSupportedMaze("maze_state");
     else doReconnect("bad maze_state");
@@ -4553,7 +4001,7 @@ static void handleMoveAck(JsonDocument& doc) {
     const bool caught = !st.isNull() && (st["caught"] | false);
     const bool goalMoved = !st.isNull() && (st["goal_moved"] | false);
     const bool goalCaught = caught && !st["newsize"].isNull();
-    const bool hasNewMaze = !doc["maze"].isNull() || gStreamValid || !doc["seed_hex"].isNull();
+    const bool hasNewMaze = !doc["maze"].isNull();
 
     if (hasNewMaze) {
       // Goal catches and ghost catches both replace the maze. Adopt the NEW
@@ -4561,9 +4009,7 @@ static void handleMoveAck(JsonDocument& doc) {
       // state.position in a caught ack may describe the old maze and must not
       // be validated against the new maze dimensions.
       const int size = doc["size"] | 0;
-      bool selfDrawn = trySelfDrawMaze(size, doc["seed_hex"] | (const char*)"",
-          doc["density_ppm"] | 500000, doc["maze_root"] | (const char*)"", "catch");
-      if (!selfDrawn && !adoptMazeArr(doc["maze"].as<JsonVariantConst>(), size)) {
+      if (!adoptMazeArr(doc["maze"].as<JsonVariantConst>(), size)) {
         if (gMazeTooBig) waitForSupportedMaze("maze_move_ack");
         else doReconnect("bad maze in move ack");
         return;
@@ -5161,75 +4607,6 @@ static bool streamParseSparseMaze(const char* s, size_t n, uint8_t** outCells,
   return true;
 }
 
-static void handleDrawChallenge(JsonDocument& doc) {
-  int size = doc["size"] | 5;
-  const char* seedHex = doc["seed_hex"] | (const char*)"";
-  const char* secret = doc["secret"] | (const char*)"";
-  int densityPpm = doc["density_ppm"] | 350000;
-  int64_t expiry = doc["expiry"] | (int64_t)0;
-  JsonArrayConst idx = doc["sample_indices"].as<JsonArrayConst>();
-  if (expiry > 1000000000LL) {
-    int64_t nowMs = (int64_t)time(nullptr) * 1000LL;
-    int64_t expMs = expiry > 1000000000000LL ? expiry : expiry * 1000LL;
-    if (nowMs > expMs) { logf_("DRAW", "challenge ignored: expired"); return; }
-  }
-  size_t nIdx = idx.isNull() ? 0 : idx.size();
-  if (!*seedHex || !*secret || strlen(secret) > 256 ||
-      size < 5 || size > MCX_LOCAL_DRAW_MAX_DIM || nIdx == 0 || nIdx > 1024) {
-    logf_("DRAW", "challenge ignored: bad fields/above ceiling");
-    return;
-  }
-  int ncells = size * size * size;
-  for (size_t i = 0; i < nIdx; i++) {
-    if (!idx[i].is<int>() || idx[i].as<int>() < 0 || idx[i].as<int>() >= ncells) {
-      logf_("DRAW", "challenge ignored: bad sample index");
-      return;
-    }
-  }
-  uint8_t* cells = mcxGenerateMazeLocal(seedHex, size, densityPpm);
-  if (!cells) { logf_("DRAW", "local generation failed, ignored"); return; }
-  uint8_t root[32];
-  keccak256(cells, (size_t)ncells, root);
-  char rootHex[65];
-  hexEncode(root, 32, rootHex);
-  size_t cellsLen = nIdx * 2;
-  char* cellsStr = (char*)malloc(cellsLen + 1);
-  size_t secretLen = strlen(secret);
-  char* tIn = (char*)malloc(secretLen + 66 + nIdx);
-  char* out = (char*)malloc(cellsLen + 320);
-  if (!cellsStr || !tIn || !out) {
-    free(cells); free(cellsStr); free(tIn); free(out);
-    logf_("DRAW", "alloc failed, ignored");
-    return;
-  }
-  size_t co = 0;
-  for (size_t i = 0; i < nIdx; i++) {
-    if (i) cellsStr[co++] = ',';
-    cellsStr[co++] = cells[idx[i].as<int>()] ? '1' : '0';
-  }
-  cellsStr[co] = 0;
-  memcpy(tIn, secret, secretLen);
-  tIn[secretLen] = ':';
-  memcpy(tIn + secretLen + 1, rootHex, 64);
-  tIn[secretLen + 65] = ':';
-  for (size_t i = 0; i < nIdx; i++)
-    tIn[secretLen + 66 + i] = (char)(cells[idx[i].as<int>()] ? 1 : 0);
-  uint8_t digest[32];
-  mcxSha256((const uint8_t*)tIn, secretLen + 66 + nIdx, digest);
-  char transcript[65];
-  hexEncode(digest, 32, transcript);
-  int n = snprintf(out, cellsLen + 320,
-      "{\"type\":\"draw_response\",\"miner_id\":\"%s\",\"root\":\"%s\","
-      "\"cells\":[%s],\"transcript\":\"%s\"}",
-      gMinerId, rootHex, cellsStr, transcript);
-  if (n > 0 && n < (int)(cellsLen + 320) && wsSend(out, (size_t)n))
-    logf_("DRAW", "draw_response sent size=%d cells=%u root=%.12s..",
-          size, (unsigned)nIdx, rootHex);
-  else
-    logf_("DRAW", "draw_response send failed");
-  free(cells); free(cellsStr); free(tIn); free(out);
-}
-
 static void handleMessage(const char* payload, size_t len) {
   gLastFrameMs = millis();
   if (!payload || len == 0 || len > MCX_MAX_JSON_BYTES) {
@@ -5381,11 +4758,6 @@ static void handleMessage(const char* payload, size_t len) {
     } else if (gPhase == PH_MINE) {
       requestResync("server error");
     }
-  } else if (strcmp(type, "draw_challenge") == 0) {
-    handleDrawChallenge(doc);
-  } else if (strcmp(type, "draw_result") == 0) {
-    logf_("DRAW", "%s (%s)", (doc["accepted"] | false) ? "PASS" : "FAIL",
-          doc["reason"] | "?");
   } else if (strcmp(type, "maze_init") == 0) {
     handleMazeInit(doc);
   } else if (strcmp(type, "maze_state") == 0) {
