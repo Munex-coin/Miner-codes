@@ -3824,6 +3824,17 @@ class PCMiner:
         self._backoff_n = n + 1
         return base + random.uniform(0, 2.0)
 
+    def _reg_busy_wait_s(self, data):
+        # REG-BUSY-1: honour the node's retry_after_ms (old nodes
+        # send it only on slow_down; new nodes also on the error).
+        try:
+            ms = float((data or {}).get("retry_after_ms") or 0)
+        except Exception:
+            ms = 0
+        if ms <= 0:
+            ms = float(getattr(self, "_reg_retry_after_ms", 0) or 5000)
+        return max(1.0, min(ms / 1000.0, 60.0))
+
     async def connect(self, url=None):
         if url is None:
             url = self.node_url
@@ -3981,6 +3992,15 @@ class PCMiner:
                     # and keep waiting for the registration reply.
                     await self._handle_draw_challenge(cand)
                     continue
+                elif ct == "slow_down":
+                    self._reg_retry_after_ms = cand.get("retry_after_ms")
+                    continue
+                elif ct == "error" and "registration busy" in str(cand.get("message") or "").lower():
+                    _w = self._reg_busy_wait_s(cand) + random.uniform(0, 2.0)
+                    log(f"Registration busy on node — waiting {_w:.0f}s before retry (not a failure)", "warning", "net0")
+                    self._reg_busy = True
+                    await asyncio.sleep(_w)
+                    return False, False
                 else:
                     continue
             if data is None:
@@ -4086,8 +4106,18 @@ class PCMiner:
                 elif ft == "draw_result":
                     log(f"[GIVE-CHECK] draw {'PASS' if final_data.get('accepted') else 'FAIL'} ({final_data.get('reason')})", "info", "net0")
                 elif ft == "slow_down":
-                    self._note_rate_limited()
-                    log(f"[GIVE-CHECK] node slow_down: {final_data.get('message')} retry_after_ms={final_data.get('retry_after_ms')}", "warning", "net0")
+                    # REG-BUSY-1: a queued registration is alive, not
+                    # a rate limit -- extend the maze_init deadline
+                    # and wait; never pace moves for it, never error.
+                    self._reg_retry_after_ms = final_data.get("retry_after_ms")
+                    if final_data.get("queued"):
+                        deadline_loop = max(deadline_loop, time.time() + 120)
+                        _now = time.time()
+                        if _now - getattr(self, "_reg_queue_last_log", 0.0) >= 30.0:
+                            self._reg_queue_last_log = _now
+                            log(f"Registration queued on node (waiting={final_data.get('waiting')}) — holding for maze_init", "info", "net0")
+                    else:
+                        log(f"[GIVE-CHECK] node slow_down: {final_data.get('message')} retry_after_ms={final_data.get('retry_after_ms')}", "warning", "net0")
                 elif ft == "registered":
                     self.registered = True
                     self.balance = final_data.get("confirmed_balance", 0)
@@ -4101,6 +4131,12 @@ class PCMiner:
                     return False, _already
                 elif ft == "error":
                     _err_msg = str(final_data.get("message") or final_data.get("error") or "")
+                    if "registration busy" in _err_msg.lower():
+                        _w = self._reg_busy_wait_s(final_data) + random.uniform(0, 2.0)
+                        log(f"Registration busy on node — waiting {_w:.0f}s before retry (not a failure)", "warning", "net0")
+                        self._reg_busy = True
+                        await asyncio.sleep(_w)
+                        return False, False
                     if "Maze already in use" in _err_msg:
                         # R24: this maze key is already owned by a
                         # different connected miner on this wallet.
@@ -6025,7 +6061,10 @@ class PCMiner:
         elif msg_type == "slow_down":
             # GIVE-CHECK load shed: like a rate limit, never a move
             # ack (pending_ack is left for its own timeout/retry).
-            self._note_rate_limited()
+            # REG-BUSY-1: registration queue/busy is not a move rate
+            # limit -- do not pace moves for it.
+            if not (data.get("queued") or "registration" in str(data.get("message") or "").lower()):
+                self._note_rate_limited()
             _now = time.time()
             if _now - getattr(self, "_gc_slow_last_log", 0.0) >= 30.0:
                 self._gc_slow_last_log = _now
@@ -6369,13 +6408,20 @@ class PCMiner:
                     else:
                         log("Old connection closed but recovery active, keeping new connection", "info", "net0")
             else:
-                log("Registration failed, retrying...", "warning", "net0")
+                _reg_busy = bool(getattr(self, "_reg_busy", False))
+                self._reg_busy = False
+                log("Registration busy, retrying after node wait..." if _reg_busy else "Registration failed, retrying...", "warning", "net0")
                 # R40-3: the failed registration's socket is still open
                 # on the node (miner_websockets[miner_id] holds it).
                 # Close it before retrying, or the re-register is
                 # rejected as "already connected" from another device
                 # - the old socket is this miner's own abandoned one.
                 await self.disconnect()
+                if _reg_busy:
+                    # REG-BUSY-1: already waited retry_after; a busy
+                    # node is not a dead peer -- no fail count, no
+                    # extra backoff, retry registration now.
+                    continue
                 # A node that accepts TCP but never registers used to
                 # pin the miner forever (no attempt counting here).
                 # Count it like a connect failure and, past
