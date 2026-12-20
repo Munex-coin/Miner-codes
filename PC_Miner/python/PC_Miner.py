@@ -1221,6 +1221,38 @@ def _local_gen_dense(seed_hex, size, density_ppm, turb_ppm):
     except Exception:
         return None
 
+def _gc_build_draw_response(data, miner_id, dense, root):
+    """GIVE-CHECK: build draw_response from a locally drawn maze.
+    cells are the flat-index cells (idx = (z*size+y)*size+x, 1=wall)
+    and transcript = sha256(secret + root + cells) with ":" separators
+    and raw 0/1 cell bytes -- the exact contract node.py checks.
+    Returns None on malformed challenge input."""
+    try:
+        size = int(data.get("size"))
+        secret = data.get("secret")
+        indices = data.get("sample_indices")
+        if not isinstance(secret, str) or not secret or len(secret) > 128:
+            return None
+        if not isinstance(indices, list) or not (1 <= len(indices) <= 64):
+            return None
+        if dense is None or len(dense) != size or not isinstance(root, str):
+            return None
+        cells = []
+        for idx in indices:
+            if isinstance(idx, bool) or not isinstance(idx, int):
+                return None
+            if not (0 <= idx < size * size * size):
+                return None
+            z, rem = divmod(idx, size * size)
+            y, x = divmod(rem, size)
+            cells.append(1 if dense[z][y][x] else 0)
+        transcript = hashlib.sha256(
+            f"{secret}:{root.lower()}:".encode() + bytes(cells)).hexdigest()
+        return {"type": "draw_response", "miner_id": miner_id,
+                "root": root.lower(), "cells": cells, "transcript": transcript}
+    except Exception:
+        return None
+
 def pubkey_to_address(pub_hex: str) -> str:
     pub_hex = pub_hex.removeprefix("0x")
     if pub_hex.startswith("04"):
@@ -3694,6 +3726,9 @@ class PCMiner:
         # rate-limit (429) response; 0.0 means none ever observed. The
         # CPU governor consults this before ever mentioning rate limits.
         self._rate_limited_seen_at = 0.0
+        # GIVE-CHECK: background draw task + slow_down log throttle.
+        self._draw_task = None
+        self._gc_slow_last_log = 0.0
 
         # CPU-TARGET-3: numpy D3QN when available (BLAS threads sized from the
         # CPU target; one core stays free below 95% so the websocket loop
@@ -3941,6 +3976,11 @@ class PCMiner:
                 elif ct == "maze_init":
                     data = cand
                     break
+                elif ct == "draw_challenge":
+                    # GIVE-CHECK: answer inline (size 5, executor)
+                    # and keep waiting for the registration reply.
+                    await self._handle_draw_challenge(cand)
+                    continue
                 else:
                     continue
             if data is None:
@@ -4039,6 +4079,15 @@ class PCMiner:
                     asyncio.create_task(self.fetch_balance())
                     self._ever_registered = True
                     return True, False
+                elif ft == "draw_challenge":
+                    # GIVE-CHECK: draw locally and reply, then keep
+                    # waiting for maze_init -- never stall registration.
+                    await self._handle_draw_challenge(final_data)
+                elif ft == "draw_result":
+                    log(f"[GIVE-CHECK] draw {'PASS' if final_data.get('accepted') else 'FAIL'} ({final_data.get('reason')})", "info", "net0")
+                elif ft == "slow_down":
+                    self._note_rate_limited()
+                    log(f"[GIVE-CHECK] node slow_down: {final_data.get('message')} retry_after_ms={final_data.get('retry_after_ms')}", "warning", "net0")
                 elif ft == "registered":
                     self.registered = True
                     self.balance = final_data.get("confirmed_balance", 0)
@@ -5659,6 +5708,42 @@ class PCMiner:
         self._last_move_time = time.time()
         self.pow_pending = False
 
+    async def _handle_draw_challenge(self, data):
+        """GIVE-CHECK: draw the node's tiny sample maze locally via
+        _local_gen_dense (executor, so the message loop never stalls)
+        and reply draw_response. Any failure is logged only; mining
+        continues exactly as before."""
+        try:
+            size = int(data.get("size") or 0)
+            seed_hex = data.get("seed_hex") or ""
+            # Refuse oversized/malformed challenges: a hostile or buggy
+            # node must not make the miner burn CPU on a huge maze.
+            if not (5 <= size <= 10) or len(str(seed_hex)) != 64:
+                log(f"[GIVE-CHECK] ignoring draw_challenge size={size} seed_len={len(str(seed_hex))}", "warning", "net0")
+                return
+            bytes.fromhex(str(seed_hex))
+            expiry = data.get("expiry")
+            if expiry is not None and time.time() > float(expiry):
+                log("[GIVE-CHECK] ignoring expired draw_challenge", "warning", "net0")
+                return
+            _t0 = time.time()
+            _lg = await asyncio.get_event_loop().run_in_executor(
+                None, _local_gen_dense, str(seed_hex), size,
+                int(data.get("density_ppm", 350000)), int(data.get("turb_ppm", 0)))
+            if _lg is None:
+                log("[GIVE-CHECK] local draw failed (generation returned None)", "warning", "net0")
+                return
+            _dense, _root = _lg
+            _resp = _gc_build_draw_response(data, self.miner_id, _dense, _root)
+            if _resp is None:
+                log("[GIVE-CHECK] local draw failed (bad challenge fields)", "warning", "net0")
+                return
+            if self.ws:
+                await self.ws.send(json.dumps(_resp))
+            log(f"[GIVE-CHECK] draw_response sent size={size} root={_root[:12]}.. cells={len(_resp['cells'])} in {(time.time()-_t0)*1000:.0f}ms", "info", "net0")
+        except Exception as _e:
+            log(f"[GIVE-CHECK] draw_challenge handling failed: {_e}", "warning", "net0")
+
     async def handle_message(self, data):
         self.last_message_time = time.time()
         msg_type = data.get("type")
@@ -5927,6 +6012,24 @@ class PCMiner:
                 self._pending_block = None
                 log(f"Block #{_pb.get('id')} NOT accepted by node ({_cr}) — "
                     f"not counted", "warning", "sys0")
+
+        elif msg_type == "draw_challenge":
+            # GIVE-CHECK: background task so acks/moves never wait
+            # on the (tiny) local draw.
+            _t = asyncio.create_task(self._handle_draw_challenge(data))
+            self._draw_task = _t
+
+        elif msg_type == "draw_result":
+            log(f"[GIVE-CHECK] draw {'PASS' if data.get('accepted') else 'FAIL'} ({data.get('reason')})", "info", "net0")
+
+        elif msg_type == "slow_down":
+            # GIVE-CHECK load shed: like a rate limit, never a move
+            # ack (pending_ack is left for its own timeout/retry).
+            self._note_rate_limited()
+            _now = time.time()
+            if _now - getattr(self, "_gc_slow_last_log", 0.0) >= 30.0:
+                self._gc_slow_last_log = _now
+                log(f"[GIVE-CHECK] node slow_down: {data.get('message')} retry_after_ms={data.get('retry_after_ms')}", "warning", "net0")
 
         elif msg_type == "error":
             # POLISH-2: an "error" reply is never a move ack —
