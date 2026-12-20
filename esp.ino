@@ -39,23 +39,6 @@
 #define MOVE_PACING_MS                150
 #define MAX_MAZE_DIM                  24
 #define NO_PATH_RESYNC_LIMIT          3
-#define AI_EPS_START                  0.20f
-#define AI_EPS_MIN                    0.05f
-#define AI_EPS_DECAY                  0.999f
-#define AI_LEARNING_RATE              0.08f
-#define AI_GAMMA                      0.90f
-#define AI_R_REWARD_STEP              1.0f
-#define AI_R_GOAL                     10.0f
-#define AI_R_WALL                     (-2.0f)
-#define AI_R_REJECT                   (-1.0f)
-#define AI_R_GHOST                    (-5.0f)
-
-#define AI_USE_LLM                    1
-#define AI_LLM_INT8                   1
-#define AI_MODEL_FS_PATH              "/mcx_model.bin"
-#define AI_TOKENIZER_FS_PATH          "/mcx_tok.bin"
-#define AI_LLM_PROMPT                 "Munex maze. Choose one direction east west north south up down. Next move:"
-
 #include <stdint.h>
 #include <stddef.h>
 struct Mj;
@@ -65,13 +48,8 @@ struct MjParser;
 struct OutBuf;
 struct MazeStream;
 enum MjType : uint8_t;
-struct Cfg;
-struct QT;
-struct Model;
-struct Scratch;
 struct McxConsensusRng;
 struct McxGenCtx;
-struct BpeTokenizer;
 
 enum WStype_t {
   WStype_ERROR = 0,
@@ -144,7 +122,6 @@ static int mbedtls_base64_decode(unsigned char* dst, size_t dlen, size_t* olen,
 #if defined(WEBSOCKETS_MAX_DATA_SIZE) && WEBSOCKETS_MAX_DATA_SIZE < (24u * 24u * 24u * 2u + 4096u)
 #warning "WebSockets receive limit may reject MAX_MAZE_DIM=24 frames; see RX-cap comment above."
 #endif
-#include <LittleFS.h>
 #include <time.h>
 #if __has_include(<mbedtls/sha256.h>)
 #include <mbedtls/sha256.h>
@@ -359,25 +336,25 @@ RTC_DATA_ATTR static uint32_t gRtcMagic = 0;
 RTC_DATA_ATTR static uint32_t gRtcStage = 0;
 RTC_DATA_ATTR static uint32_t gRtcPanicBoots = 0;
 RTC_DATA_ATTR static uint32_t gRtcBoots = 0;
-enum McxStage : uint32_t { STAGE_IDLE=0, STAGE_SETUP=1, STAGE_LLM_INIT=2,
+enum McxStage : uint32_t { STAGE_IDLE=0, STAGE_SETUP=1, STAGE_RESERVED2=2,
   STAGE_WS_CONNECT=3, STAGE_HANDSHAKE=4, STAGE_RX_MSG=5, STAGE_STREAM_MAZE=6,
   STAGE_LOCAL_GEN=7, STAGE_PRODUCE_BLOCK=8, STAGE_SIGN=9, STAGE_BFS_MOVE=10,
-  STAGE_LLM_SCORE=11, STAGE_CHALLENGE=12, STAGE_POW=13, STAGE_WIFI_BEGIN=14,
-  STAGE_NTP_CFG=15, STAGE_FS_MOUNT=16, STAGE_IDENTITY=17, STAGE_LOOP=18,
+  STAGE_RESERVED11=11, STAGE_CHALLENGE=12, STAGE_POW=13, STAGE_WIFI_BEGIN=14,
+  STAGE_NTP_CFG=15, STAGE_RESERVED16=16, STAGE_IDENTITY=17, STAGE_LOOP=18,
   STAGE_WS_RX=19, STAGE_WS_SEND=20 };
 static bool gSafeMode = false;
 static inline void mcxStage(uint32_t st) { gRtcStage = st; }
 static const char* mcxStageName(uint32_t st) {
   switch (st) {
     case STAGE_IDLE: return "idle"; case STAGE_SETUP: return "setup";
-    case STAGE_LLM_INIT: return "llm-init"; case STAGE_WS_CONNECT: return "ws-connect";
+    case STAGE_RESERVED2: return "reserved"; case STAGE_WS_CONNECT: return "ws-connect";
     case STAGE_HANDSHAKE: return "ws-handshake"; case STAGE_RX_MSG: return "rx-message";
     case STAGE_STREAM_MAZE: return "stream-maze-parse"; case STAGE_LOCAL_GEN: return "local-maze-gen";
     case STAGE_PRODUCE_BLOCK: return "produce-block"; case STAGE_SIGN: return "sign";
-    case STAGE_BFS_MOVE: return "bfs/move"; case STAGE_LLM_SCORE: return "llm-score";
+    case STAGE_BFS_MOVE: return "bfs/move"; case STAGE_RESERVED11: return "reserved";
     case STAGE_CHALLENGE: return "memory-challenge"; case STAGE_POW: return "pow";
     case STAGE_WIFI_BEGIN: return "wifi-begin"; case STAGE_NTP_CFG: return "ntp-config";
-    case STAGE_FS_MOUNT: return "littlefs-mount"; case STAGE_IDENTITY: return "identity";
+    case STAGE_RESERVED16: return "reserved"; case STAGE_IDENTITY: return "identity";
     case STAGE_LOOP: return "loop"; case STAGE_WS_RX: return "ws-rx";
     case STAGE_WS_SEND: return "ws-send";
     default: return "?";
@@ -947,776 +924,6 @@ struct MjParser {
 
 struct OutBuf { char* p; size_t cap; size_t len; bool fail; void (*sink)(void*, const char*, size_t) = NULL; void* sinkCtx = NULL; };
 
-#if AI_USE_LLM
-#define MCX_HAVE_LLM 1
-#if AI_LLM_INT8
-#define LLM_INT8_ACT 1
-#endif
-
-#ifndef LLM_H
-#define LLM_H
-#include <stdint.h>
-#include <math.h>
-#include <string.h>
-
-#define LLM_MAGIC 0x00454C50u
-#define LLM_FORMAT_VERSION 1u
-#define LLM_FLAG_TIED_HEAD 1u
-#define LLM_FLAGS_KNOWN LLM_FLAG_TIED_HEAD
-#define LLM_HEADER_BYTES 56u
-#define LLM_HEADER_MAX 4096u
-#define LLM_MAX_LAYERS 32
-#define RMS_EPS 1e-6f
-#define LLM_Q8_MAX_INPUT 4096
-
-typedef struct Cfg {
-  int vocab, dim, n_layers, n_heads, ffn, ple_dim, seq_len, group;
-  float rope_theta;
-} Cfg;
-
-typedef struct QT {
-  const uint8_t  *codes;
-  const uint8_t *scales;
-  int rows, cols, group, n_groups, row_bytes;
-
-  const int8_t *w8;
-  const float  *scale8;
-} QT;
-
-static inline float half2float(uint16_t h) {
-  uint32_t sign = (uint32_t)(h & 0x8000) << 16;
-  uint32_t exp = (h >> 10) & 0x1F, man = h & 0x3FF, f;
-  if (exp == 0) {
-    if (man == 0) f = sign;
-    else {
-      exp = 127 - 15 + 1;
-      while (!(man & 0x400)) { man <<= 1; exp--; }
-      man &= 0x3FF; f = sign | (exp << 23) | (man << 13);
-    }
-  } else if (exp == 0x1F) {
-    f = sign | 0x7F800000u | (man << 13);
-  } else {
-    f = sign | ((exp - 15 + 127) << 23) | (man << 13);
-  }
-  float out; memcpy(&out, &f, 4); return out;
-}
-
-typedef struct Model {
-  Cfg c;
-  QT tok_emb;
-  QT out_head;
-  int out_vocab;
-  QT ple_model_proj;
-  const float *ple_proj_norm;
-  QT ple_table;
-  const float *attn_norm[LLM_MAX_LAYERS];
-  QT qkv[LLM_MAX_LAYERS];
-  QT attn_proj[LLM_MAX_LAYERS];
-  const float *ffn_norm[LLM_MAX_LAYERS];
-  QT gate[LLM_MAX_LAYERS], up[LLM_MAX_LAYERS], down[LLM_MAX_LAYERS];
-  QT ple_gate[LLM_MAX_LAYERS];
-  QT ple_proj[LLM_MAX_LAYERS];
-  const float *ple_norm[LLM_MAX_LAYERS];
-  const float *out_norm;
-  size_t image_bytes;
-
-  void (*head_matvec)(const QT *, const float *, float *);
-  void (*layer_matvec)(const QT *, const float *, float *);
-} Model;
-
-static uint32_t llm_rd_u32(const uint8_t *p) {
-  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-static int32_t llm_rd_i32(const uint8_t *p) { return (int32_t)llm_rd_u32(p); }
-static bool llm_has_bytes(const uint8_t *p, const uint8_t *end, size_t n) {
-  return p && end && p <= end && n <= (size_t)(end - p);
-}
-static bool llm_mul_size(size_t a, size_t b, size_t *out) {
-  if (!out || (a != 0 && b > SIZE_MAX / a)) return false;
-  *out = a * b;
-  return true;
-}
-static const uint8_t *bind_q(const uint8_t *p, const uint8_t *end,
-                             QT *t, int rows, int cols) {
-  if (!t || rows <= 0 || cols <= 0 || !llm_has_bytes(p, end, 4)) return NULL;
-  int32_t group = llm_rd_i32(p);
-  p += 4;
-  if (group <= 0 || group > 4096) return NULL;
-  size_t n_groups = ((size_t)cols + (size_t)group - 1u) / (size_t)group;
-  size_t row_bytes = ((size_t)cols + 1u) / 2u;
-  size_t codes_bytes, scale_count, scales_bytes, total;
-  if (!llm_mul_size((size_t)rows, row_bytes, &codes_bytes) ||
-      !llm_mul_size((size_t)rows, n_groups, &scale_count) ||
-      !llm_mul_size(scale_count, sizeof(uint16_t), &scales_bytes) ||
-      codes_bytes > SIZE_MAX - scales_bytes) return NULL;
-  total = codes_bytes + scales_bytes;
-  if (!llm_has_bytes(p, end, total)) return NULL;
-  t->rows = rows; t->cols = cols; t->group = group;
-  t->n_groups = (int)n_groups; t->row_bytes = (int)row_bytes;
-  t->codes = p; p += codes_bytes;
-  t->scales = p; p += scales_bytes;
-  t->w8 = NULL; t->scale8 = NULL;
-  return p;
-}
-static const uint8_t *bind_f(const uint8_t *p, const uint8_t *end,
-                             const float **t, int n) {
-  size_t bytes;
-  if (!t || n <= 0 || !llm_mul_size((size_t)n, sizeof(float), &bytes) ||
-      !llm_has_bytes(p, end, bytes)) return NULL;
-  *t = (const float *)p;
-  return p + bytes;
-}
-
-static inline uint16_t qt_scale_bits(const QT *t, size_t index) {
-  uint16_t h = 0;
-  memcpy(&h, t->scales + index * sizeof(h), sizeof(h));
-  return h;
-}
-static inline float qt_scale_value(const QT *t, size_t index) {
-  return half2float(qt_scale_bits(t, index));
-}
-
-static inline void deq_row(const QT *t, int r, float *out) {
-  const uint8_t *row = t->codes + (size_t)r * t->row_bytes;
-  for (int gi = 0; gi < t->n_groups; gi++) {
-    int begin = gi * t->group;
-    int end = begin + t->group;
-    if (end > t->cols) end = t->cols;
-    float scale = qt_scale_value(t, (size_t)r * (size_t)t->n_groups + (size_t)gi);
-    int j = begin;
-    if ((j & 1) && j < end) {
-      out[j] = (float)((row[j >> 1] >> 4) - 8) * scale;
-      j++;
-    }
-    for (; j + 1 < end; j += 2) {
-      uint8_t byte = row[j >> 1];
-      out[j] = (float)((byte & 0xF) - 8) * scale;
-      out[j + 1] = (float)((byte >> 4) - 8) * scale;
-    }
-    if (j < end) {
-      uint8_t byte = row[j >> 1];
-      int code = (j & 1) ? (byte >> 4) : (byte & 0xF);
-      out[j] = (float)(code - 8) * scale;
-    }
-  }
-}
-
-static inline void matvec_q_range(const QT *t, const float *x, float *y,
-                                  int row_begin, int row_end) {
-  for (int r = row_begin; r < row_end; r++) {
-    const uint8_t *row = t->codes + (size_t)r * t->row_bytes;
-    float acc = 0.f;
-    for (int gi = 0; gi < t->n_groups; gi++) {
-      int begin = gi * t->group;
-      int end = begin + t->group;
-      if (end > t->cols) end = t->cols;
-      float scale = qt_scale_value(t, (size_t)r * (size_t)t->n_groups + (size_t)gi);
-      float group_acc = 0.f;
-      int j = begin;
-      if ((j & 1) && j < end) {
-        group_acc += (float)((row[j >> 1] >> 4) - 8) * x[j];
-        j++;
-      }
-      for (; j + 1 < end; j += 2) {
-        uint8_t byte = row[j >> 1];
-        group_acc += (float)((byte & 0xF) - 8) * x[j];
-        group_acc += (float)((byte >> 4) - 8) * x[j + 1];
-      }
-      if (j < end) {
-        uint8_t byte = row[j >> 1];
-        int code = (j & 1) ? (byte >> 4) : (byte & 0xF);
-        group_acc += (float)(code - 8) * x[j];
-      }
-      acc += group_acc * scale;
-    }
-    y[r] = acc;
-  }
-}
-
-static inline void matvec_q(const QT *t, const float *x, float *y) {
-  matvec_q_range(t, x, y, 0, t->rows);
-}
-
-static inline void quantize_act(const float *x, int n, int8_t *xq, float *x_scale) {
-  float xmax = 1e-8f;
-  for (int j = 0; j < n; j++) { float a = fabsf(x[j]); if (a > xmax) xmax = a; }
-  float inv = 127.f / xmax;
-  for (int j = 0; j < n; j++) {
-    int q = (int)lrintf(x[j] * inv);
-    xq[j] = (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));
-  }
-  *x_scale = xmax / 127.f;
-}
-
-static inline void matvec_q8_range(const QT *t, const int8_t *xq, float x_scale,
-                            float *y, int row_begin, int row_end) {
-  for (int r = row_begin; r < row_end; r++) {
-    const uint8_t *row = t->codes + (size_t)r * t->row_bytes;
-    float acc = 0.f;
-    for (int gi = 0; gi < t->n_groups; gi++) {
-      int begin = gi * t->group, end = begin + t->group;
-      if (end > t->cols) end = t->cols;
-      int32_t g = 0;
-      for (int j = begin; j < end; j++) {
-        uint8_t byte = row[j >> 1];
-        int code = (j & 1) ? (byte >> 4) : (byte & 0xF);
-        g += (code - 8) * (int)xq[j];
-      }
-      acc += (float)g * qt_scale_value(t, (size_t)r * (size_t)t->n_groups + (size_t)gi);
-    }
-    y[r] = acc * x_scale;
-  }
-}
-
-static inline int32_t llm_dot_i8(const int8_t *a, const int8_t *b, int n) {
-  int32_t acc = 0;
-  for (int i = 0; i < n; i++) acc += (int32_t)a[i] * (int32_t)b[i];
-  return acc;
-}
-
-#if defined(__GNUC__)
-__attribute__((noinline))
-#endif
-static void matvec_i8_range(const QT *t, const int8_t *xq, float x_scale,
-                            float *y, int row_begin, int row_end) {
-  int g = t->group, ng = t->n_groups, cols = t->cols;
-  for (int r = row_begin; r < row_end; r++) {
-    const int8_t *w = t->w8 + (size_t)r * cols;
-    const float *sc = t->scale8 + (size_t)r * ng;
-    float acc = 0.f;
-    for (int gi = 0; gi < ng; gi++) {
-      int begin = gi * g, end = begin + g;
-      if (end > cols) end = cols;
-      acc += (float)llm_dot_i8(w + begin, xq + begin, end - begin) * sc[gi];
-    }
-    y[r] = acc * x_scale;
-  }
-}
-
-static inline void matvec_q8(const QT *t, const float *x, float *y) {
-  static int8_t xq[LLM_Q8_MAX_INPUT];
-  float xs;
-  quantize_act(x, t->cols, xq, &xs);
-  if (t->w8 != NULL) { matvec_i8_range(t, xq, xs, y, 0, t->rows); return; }
-  matvec_q8_range(t, xq, xs, y, 0, t->rows);
-}
-
-#ifdef LLM_INT8_ACT
-#define MATVEC matvec_q8
-#else
-#define MATVEC matvec_q
-#endif
-static inline void rmsnorm(const float *x, const float *w, int n, float *out) {
-  float ss = 0.f;
-  for (int i = 0; i < n; i++) ss += x[i] * x[i];
-  float inv = 1.f / sqrtf(ss / n + RMS_EPS);
-  if (((uintptr_t)w & (sizeof(float) - 1)) == 0) {
-    for (int i = 0; i < n; i++) out[i] = w[i] * x[i] * inv;
-    return;
-  }
-  const uint8_t *wb = (const uint8_t *)w;
-  for (int i = 0; i < n; i++) {
-    float wi;
-    memcpy(&wi, wb + (size_t)i * sizeof(float), sizeof wi);
-    out[i] = wi * x[i] * inv;
-  }
-}
-static inline float gelu(float x) { return 0.5f * x * (1.f + erff(x * 0.70710678f)); }
-static inline float silu(float x) { return x / (1.f + expf(-x)); }
-
-static int llm_load(const uint8_t *base, size_t image_len, Model *m) {
-  if (!base || !m || image_len < LLM_HEADER_BYTES || sizeof(float) != 4) return -2;
-  const uint8_t *end = base + image_len;
-  uint32_t magic = llm_rd_u32(base + 0);
-  uint32_t version = llm_rd_u32(base + 4);
-  uint32_t header_bytes = llm_rd_u32(base + 8);
-  uint32_t flags = llm_rd_u32(base + 12);
-  if (magic != LLM_MAGIC) return -1;
-  if (version == 0 || version > LLM_FORMAT_VERSION) return -3;
-  if (header_bytes < LLM_HEADER_BYTES || header_bytes > LLM_HEADER_MAX ||
-      header_bytes > image_len) return -2;
-  if (flags & ~(uint32_t)LLM_FLAGS_KNOWN) return -3;
-
-  const uint8_t *h = base + 16;
-  uint32_t in_vocab = llm_rd_u32(h); h += 4;
-  uint32_t out_vocab = llm_rd_u32(h); h += 4;
-  int32_t hv[7];
-  for (int i = 0; i < 7; ++i, h += 4) hv[i] = llm_rd_i32(h);
-  uint32_t rope_bits = llm_rd_u32(h);
-  memcpy(&m->c.rope_theta, &rope_bits, sizeof(rope_bits));
-
-  if (in_vocab < 256 || in_vocab > 65536 || out_vocab < 1 || out_vocab > 65536)
-    return -2;
-  m->c.vocab = (int)in_vocab; m->out_vocab = (int)out_vocab;
-  m->c.dim = hv[0]; m->c.n_layers = hv[1]; m->c.n_heads = hv[2];
-  m->c.ffn = hv[3]; m->c.ple_dim = hv[4]; m->c.seq_len = hv[5]; m->c.group = hv[6];
-
-  if (m->c.dim < 1 || m->c.dim > 4096 ||
-      m->c.ffn < 1 || m->c.ffn > 4096 ||
-      m->c.ple_dim < 1 || m->c.ple_dim > 4096 ||
-      m->c.seq_len < 2 || m->c.seq_len > 2048 ||
-      m->c.group < 1 || m->c.group > 4096 ||
-      m->c.n_layers < 1 || m->c.n_layers > LLM_MAX_LAYERS ||
-      m->c.n_heads < 1 || m->c.n_heads > 128 ||
-      m->c.dim % m->c.n_heads != 0 ||
-      (m->c.dim / m->c.n_heads) % 2 != 0 ||
-      !isfinite(m->c.rope_theta) || m->c.rope_theta <= 0.0f) return -2;
-  if ((flags & LLM_FLAG_TIED_HEAD) && m->out_vocab > m->c.vocab) return -2;
-#ifdef LLM_INT8_ACT
-  if (m->c.dim > LLM_Q8_MAX_INPUT || m->c.ffn > LLM_Q8_MAX_INPUT ||
-      m->c.ple_dim > LLM_Q8_MAX_INPUT) return -2;
-#endif
-
-  m->head_matvec = NULL; m->layer_matvec = NULL;
-  int D = m->c.dim, L = m->c.n_layers, P = m->c.ple_dim, F = m->c.ffn, V = m->c.vocab;
-  const uint8_t *p = base + header_bytes;
-#define LLM_BIND_Q(dst, rows, cols) do { p = bind_q(p, end, &(dst), (rows), (cols)); if (!p) return -4; } while (0)
-#define LLM_BIND_F(dst, n) do { p = bind_f(p, end, &(dst), (n)); if (!p) return -4; } while (0)
-  LLM_BIND_Q(m->tok_emb, V, D);
-  LLM_BIND_Q(m->ple_model_proj, L * P, D);
-  LLM_BIND_F(m->ple_proj_norm, P);
-  LLM_BIND_Q(m->ple_table, V, L * P);
-  for (int i = 0; i < L; i++) {
-    LLM_BIND_F(m->attn_norm[i], D);
-    LLM_BIND_Q(m->qkv[i], 3 * D, D);
-    LLM_BIND_Q(m->attn_proj[i], D, D);
-    LLM_BIND_F(m->ffn_norm[i], D);
-    LLM_BIND_Q(m->gate[i], F, D);
-    LLM_BIND_Q(m->up[i], F, D);
-    LLM_BIND_Q(m->down[i], D, F);
-    LLM_BIND_Q(m->ple_gate[i], P, D);
-    LLM_BIND_Q(m->ple_proj[i], D, P);
-    LLM_BIND_F(m->ple_norm[i], D);
-  }
-  LLM_BIND_F(m->out_norm, D);
-  if (flags & LLM_FLAG_TIED_HEAD) {
-    m->out_head = m->tok_emb;
-    m->out_head.rows = m->out_vocab;
-  } else {
-    LLM_BIND_Q(m->out_head, m->out_vocab, D);
-  }
-#undef LLM_BIND_Q
-#undef LLM_BIND_F
-  m->image_bytes = (size_t)(p - base);
-  return 0;
-}
-
-static inline size_t llm_stage_scale_offset(const QT *t) {
-  size_t w_bytes = (size_t)t->rows * t->cols * sizeof(int8_t);
-  return (w_bytes + sizeof(float) - 1) & ~(size_t)(sizeof(float) - 1);
-}
-
-static inline size_t llm_stage_int8_bytes(const QT *t) {
-  return llm_stage_scale_offset(t)
-       + (size_t)t->rows * t->n_groups * sizeof(float);
-}
-
-static inline void llm_stage_int8(QT *t, void *buffer) {
-  int8_t *w = (int8_t *)buffer;
-  float *sc = (float *)((uint8_t *)buffer + llm_stage_scale_offset(t));
-  for (int r = 0; r < t->rows; r++) {
-#if defined(ARDUINO_ARCH_ESP32)
-
-    if ((r & 31) == 0) esp_task_wdt_reset();
-#endif
-    const uint8_t *row = t->codes + (size_t)r * t->row_bytes;
-    int8_t *dst = w + (size_t)r * t->cols;
-    for (int j = 0; j < t->cols; j++) {
-      uint8_t byte = row[j >> 1];
-      int code = (j & 1) ? (byte >> 4) : (byte & 0xF);
-      dst[j] = (int8_t)(code - 8);
-    }
-    for (int gi = 0; gi < t->n_groups; gi++)
-      sc[(size_t)r * t->n_groups + gi] =
-          qt_scale_value(t, (size_t)r * (size_t)t->n_groups + (size_t)gi);
-  }
-  t->w8 = w;
-  t->scale8 = sc;
-}
-
-static inline int llm_stage_core_int8_alloc(Model *m, void *(*alloc)(size_t)) {
-  int staged = 0;
-  QT *tensors[7];
-  void *buf = alloc(llm_stage_int8_bytes(&m->ple_model_proj));
-  if (buf) { llm_stage_int8(&m->ple_model_proj, buf); ++staged; }
-  for (int l = 0; l < m->c.n_layers; l++) {
-    tensors[0] = &m->qkv[l];       tensors[1] = &m->attn_proj[l];
-    tensors[2] = &m->gate[l];      tensors[3] = &m->up[l];
-    tensors[4] = &m->down[l];      tensors[5] = &m->ple_gate[l];
-    tensors[6] = &m->ple_proj[l];
-    for (int i = 0; i < 7; i++) {
-      void *b = alloc(llm_stage_int8_bytes(tensors[i]));
-      if (b) { llm_stage_int8(tensors[i], b); ++staged; }
-    }
-  }
-  return staged;
-}
-
-static inline int llm_core_stage_count(const Model *m) {
-  return 1 + 7 * m->c.n_layers;
-}
-
-typedef struct Scratch {
-  float *x, *h, *qkv, *att, *g1, *g2, *ple, *tmpP, *trow, *logits;
-  float *scores;
-  float *kcache, *vcache;
-#ifdef LLM_PROFILE
-  struct {
-    uint64_t input_us, attn_us, ffn_us, ple_us, head_us;
-    uint32_t calls;
-  } profile;
-#endif
-} Scratch;
-
-#ifdef LLM_PROFILE
-static void llm_profile_reset(Scratch *s) {
-  memset(&s->profile, 0, sizeof(s->profile));
-}
-#endif
-
-#define LLM_LMV(m, t, x, y) \
-  do { if ((m)->layer_matvec) (m)->layer_matvec((t), (x), (y)); \
-       else MATVEC((t), (x), (y)); } while (0)
-
-static void llm_forward(Model *m, int token, int pos, Scratch *s) {
-  int D = m->c.dim, L = m->c.n_layers, P = m->c.ple_dim, F = m->c.ffn;
-  int H = m->c.n_heads, Dh = D / H, S = m->c.seq_len;
-#ifdef LLM_PROFILE
-  uint64_t profile_t0 = (uint64_t)LLM_PROFILE_NOW();
-#endif
-
-  deq_row(&m->tok_emb, token, s->x);
-
-  LLM_LMV(m, &m->ple_model_proj, s->x, s->tmpP);
-  float dscale = 1.f / sqrtf((float)D);
-  for (int i = 0; i < L * P; i++) s->tmpP[i] *= dscale;
-  for (int l = 0; l < L; l++)
-    rmsnorm(s->tmpP + l * P, m->ple_proj_norm, P, s->tmpP + l * P);
-  deq_row(&m->ple_table, token, s->trow);
-  float sp = sqrtf((float)P), inv2 = 0.70710678f;
-  for (int i = 0; i < L * P; i++)
-    s->ple[i] = (s->tmpP[i] + s->trow[i] * sp) * inv2;
-
-  float *rope_c = s->trow, *rope_s = s->trow + Dh / 2;
-  for (int i = 0; i < Dh / 2; i++) {
-    float freq = powf(m->c.rope_theta, -2.f * i / Dh);
-    rope_c[i] = cosf(pos * freq);
-    rope_s[i] = sinf(pos * freq);
-  }
-#ifdef LLM_PROFILE
-  uint64_t profile_t1 = (uint64_t)LLM_PROFILE_NOW();
-  s->profile.input_us += profile_t1 - profile_t0;
-#endif
-
-  for (int l = 0; l < L; l++) {
-
-    rmsnorm(s->x, m->attn_norm[l], D, s->h);
-    LLM_LMV(m, &m->qkv[l], s->h, s->qkv);
-    float *q = s->qkv, *k = s->qkv + D, *v = s->qkv + 2 * D;
-
-    for (int hh = 0; hh < H; hh++) {
-      float *qh = q + hh * Dh, *kh = k + hh * Dh;
-      for (int i = 0; i < Dh / 2; i++) {
-        float c = rope_c[i], sn = rope_s[i];
-        float q1 = qh[i], q2 = qh[i + Dh / 2];
-        qh[i] = q1 * c - q2 * sn; qh[i + Dh / 2] = q2 * c + q1 * sn;
-        float k1 = kh[i], k2 = kh[i + Dh / 2];
-        kh[i] = k1 * c - k2 * sn; kh[i + Dh / 2] = k2 * c + k1 * sn;
-      }
-    }
-    float *kc = s->kcache + (size_t)l * S * D, *vc = s->vcache + (size_t)l * S * D;
-    memcpy(kc + (size_t)pos * D, k, D * sizeof(float));
-    memcpy(vc + (size_t)pos * D, v, D * sizeof(float));
-
-    float scale = 1.f / sqrtf((float)Dh);
-    for (int hh = 0; hh < H; hh++) {
-      float *qh = q + hh * Dh;
-      float *ao = s->att + hh * Dh;
-      for (int i = 0; i < Dh; i++) ao[i] = 0.f;
-      float maxs = -1e30f;
-
-      for (int t = 0; t <= pos; t++) {
-        float *kt = kc + (size_t)t * D + hh * Dh, dot = 0.f;
-        for (int i = 0; i < Dh; i++) dot += qh[i] * kt[i];
-        dot *= scale;
-        s->scores[t] = dot;
-        if (dot > maxs) maxs = dot;
-      }
-      float denom = 0.f;
-      for (int t = 0; t <= pos; t++) {
-        float w = expf(s->scores[t] - maxs); denom += w;
-        float *vt = vc + (size_t)t * D + hh * Dh;
-        for (int i = 0; i < Dh; i++) ao[i] += w * vt[i];
-      }
-      for (int i = 0; i < Dh; i++) ao[i] /= denom;
-    }
-    LLM_LMV(m, &m->attn_proj[l], s->att, s->h);
-    for (int i = 0; i < D; i++) s->x[i] += s->h[i];
-#ifdef LLM_PROFILE
-    uint64_t profile_t2 = (uint64_t)LLM_PROFILE_NOW();
-    s->profile.attn_us += profile_t2 - profile_t1;
-#endif
-
-    rmsnorm(s->x, m->ffn_norm[l], D, s->h);
-    LLM_LMV(m, &m->gate[l], s->h, s->g1);
-    LLM_LMV(m, &m->up[l], s->h, s->g2);
-    for (int i = 0; i < F; i++) s->g1[i] = silu(s->g1[i]) * s->g2[i];
-    LLM_LMV(m, &m->down[l], s->g1, s->h);
-    for (int i = 0; i < D; i++) s->x[i] += s->h[i];
-#ifdef LLM_PROFILE
-    uint64_t profile_t3 = (uint64_t)LLM_PROFILE_NOW();
-    s->profile.ffn_us += profile_t3 - profile_t2;
-#endif
-
-    LLM_LMV(m, &m->ple_gate[l], s->x, s->g2);
-    for (int i = 0; i < P; i++) s->g2[i] = gelu(s->g2[i]) * s->ple[l * P + i];
-    LLM_LMV(m, &m->ple_proj[l], s->g2, s->h);
-    rmsnorm(s->h, m->ple_norm[l], D, s->h);
-    for (int i = 0; i < D; i++) s->x[i] += s->h[i];
-#ifdef LLM_PROFILE
-    profile_t1 = (uint64_t)LLM_PROFILE_NOW();
-    s->profile.ple_us += profile_t1 - profile_t3;
-#endif
-  }
-
-  rmsnorm(s->x, m->out_norm, D, s->x);
-
-  if (m->head_matvec) m->head_matvec(&m->out_head, s->x, s->logits);
-  else MATVEC(&m->out_head, s->x, s->logits);
-#ifdef LLM_PROFILE
-  s->profile.head_us += (uint64_t)LLM_PROFILE_NOW() - profile_t1;
-  s->profile.calls++;
-#endif
-}
-
-#endif
-
-#ifndef BPE_TOKENIZER_H
-#define BPE_TOKENIZER_H
-
-#include <stdint.h>
-#include <stddef.h>
-#include <string.h>
-
-#define BTK_FORMAT_VERSION 2
-#define BTK_HEADER_BYTES 52
-#define BTK_BYTE_TABLE_BYTES 512
-#define BTK_MERGE_ENTRY_BYTES 6
-#define BTK_MAX_INPUT_BYTES 512
-
-#define BTK_MAX_TABLE_ENTRIES 0x10000
-
-#define BTK_ERR_TOO_LONG (-2)
-#define BTK_ERR_NOT_ASCII (-3)
-#define BTK_ERR_CAPACITY (-4)
-
-typedef struct BpeTokenizer {
-  const uint8_t *asset;
-  uint32_t active_vocab;
-  uint32_t merge_count;
-  uint32_t merge_base;
-  const uint8_t *byte_ids;
-  const uint8_t *merges;
-} BpeTokenizer;
-
-static uint16_t btk_u16(const uint8_t *p) {
-  return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
-}
-
-static uint32_t btk_u32(const uint8_t *p) {
-  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
-         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
-static int bpe_tokenizer_load(
-    const uint8_t *asset, size_t asset_size, BpeTokenizer *tok) {
-  if (asset == NULL || tok == NULL) return -1;
-
-  if (asset_size < BTK_HEADER_BYTES + BTK_BYTE_TABLE_BYTES) return -1;
-  if (memcmp(asset, "BTK1", 4) != 0) return -1;
-  if (btk_u32(asset + 4) != BTK_FORMAT_VERSION) return -1;
-
-  uint32_t active_vocab = btk_u32(asset + 8);
-  uint32_t merge_count = btk_u32(asset + 12);
-
-  uint32_t merge_base = btk_u32(asset + 20);
-
-  if (active_vocab < 256 || active_vocab > BTK_MAX_TABLE_ENTRIES) return -1;
-  if (merge_count == 0 || merge_count > BTK_MAX_TABLE_ENTRIES) return -1;
-
-  if (merge_base == 0 || merge_base >= active_vocab) return -1;
-  if (merge_base + merge_count > active_vocab) return -1;
-
-  size_t required = (size_t)BTK_HEADER_BYTES + BTK_BYTE_TABLE_BYTES +
-                    (size_t)merge_count * BTK_MERGE_ENTRY_BYTES;
-  if (asset_size < required) return -1;
-
-  const uint8_t *byte_ids = asset + BTK_HEADER_BYTES;
-  const uint8_t *merges = byte_ids + BTK_BYTE_TABLE_BYTES;
-  for (uint32_t i = 0; i < 256; ++i)
-    if (btk_u16(byte_ids + (size_t)i * 2) >= active_vocab) return -1;
-  uint32_t previous_key = 0;
-  for (uint32_t i = 0; i < merge_count; ++i) {
-    const uint8_t *e = merges + (size_t)i * BTK_MERGE_ENTRY_BYTES;
-    uint32_t key = btk_u32(e);
-    uint32_t left = key >> 16, right = key & 0xFFFFu;
-    uint32_t rank = btk_u16(e + 4);
-    if (left >= active_vocab || right >= active_vocab || rank >= merge_count ||
-        merge_base + rank >= active_vocab || (i > 0 && key <= previous_key)) return -1;
-    previous_key = key;
-  }
-  tok->asset = asset;
-  tok->active_vocab = active_vocab;
-  tok->merge_count = merge_count;
-  tok->merge_base = merge_base;
-  tok->byte_ids = byte_ids;
-  tok->merges = merges;
-  return 0;
-}
-
-static uint16_t btk_byte_id(const BpeTokenizer *tok, uint8_t byte) {
-  return btk_u16(tok->byte_ids + (size_t)byte * 2);
-}
-
-static int btk_merge_rank(
-    const BpeTokenizer *tok, uint16_t left, uint16_t right) {
-  uint32_t key = ((uint32_t)left << 16) | right;
-  uint32_t lo = 0, hi = tok->merge_count;
-  while (lo < hi) {
-    uint32_t mid = lo + (hi - lo) / 2;
-    const uint8_t *entry = tok->merges + (size_t)mid * BTK_MERGE_ENTRY_BYTES;
-    uint32_t candidate = btk_u32(entry);
-    if (candidate < key) lo = mid + 1;
-    else hi = mid;
-  }
-  if (lo == tok->merge_count) return -1;
-  const uint8_t *entry = tok->merges + (size_t)lo * BTK_MERGE_ENTRY_BYTES;
-  return btk_u32(entry) == key ? (int)btk_u16(entry + 4) : -1;
-}
-
-static int btk_encode_piece(
-    const BpeTokenizer *tok,
-    const uint8_t *piece,
-    int piece_len,
-    uint16_t *out,
-    int out_cap) {
-  if (!tok || !tok->byte_ids || !tok->merges || !piece || !out ||
-      piece_len < 0 || out_cap < 0) return BTK_ERR_CAPACITY;
-  if (piece_len > BTK_MAX_INPUT_BYTES || piece_len > out_cap)
-    return BTK_ERR_TOO_LONG;
-  int n = piece_len;
-  for (int i = 0; i < n; i++) out[i] = btk_byte_id(tok, piece[i]);
-
-  for (;;) {
-    int best_rank = -1;
-    uint16_t best_left = 0, best_right = 0;
-    for (int i = 0; i + 1 < n; i++) {
-      int rank = btk_merge_rank(tok, out[i], out[i + 1]);
-      if (rank >= 0 && (best_rank < 0 || rank < best_rank)) {
-        best_rank = rank;
-        best_left = out[i];
-        best_right = out[i + 1];
-      }
-    }
-    if (best_rank < 0) break;
-
-    int write = 0;
-    for (int read = 0; read < n;) {
-      if (read + 1 < n && out[read] == best_left &&
-          out[read + 1] == best_right) {
-        out[write++] = (uint16_t)(tok->merge_base + best_rank);
-        read += 2;
-      } else {
-        out[write++] = out[read++];
-      }
-    }
-    n = write;
-  }
-  return n;
-}
-
-static int btk_ascii_letter(uint8_t c) {
-  return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
-}
-
-static int btk_ascii_digit(uint8_t c) {
-  return c >= '0' && c <= '9';
-}
-
-static int btk_ascii_space(uint8_t c) {
-  return c == ' ' || c == '\t' || c == '\n' ||
-         c == '\r' || c == '\f' || c == '\v';
-}
-
-static int btk_contraction_len(const uint8_t *s, int n) {
-  static const char *suffixes[] = {"'s", "'t", "'re", "'ve", "'m", "'ll", "'d"};
-  if (n < 2 || s[0] != '\'') return 0;
-  for (unsigned i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
-    int len = (int)strlen(suffixes[i]);
-    if (len <= n && memcmp(s, suffixes[i], (size_t)len) == 0) return len;
-  }
-  return 0;
-}
-
-static int bpe_encode_ascii(
-    const BpeTokenizer *tok,
-    const char *text,
-    uint16_t *out,
-    int out_cap) {
-  if (!tok || !tok->byte_ids || !tok->merges || !text || !out || out_cap < 0)
-    return BTK_ERR_CAPACITY;
-  int len = (int)strlen(text);
-  if (len > BTK_MAX_INPUT_BYTES) return BTK_ERR_TOO_LONG;
-  for (int i = 0; i < len; i++)
-    if ((uint8_t)text[i] >= 0x80) return BTK_ERR_NOT_ASCII;
-
-  uint16_t piece_ids[BTK_MAX_INPUT_BYTES];
-  int pos = 0, written = 0;
-  while (pos < len) {
-    const uint8_t *s = (const uint8_t *)text;
-    int start = pos, contraction = btk_contraction_len(s + pos, len - pos);
-    if (contraction) {
-      pos += contraction;
-    } else if (
-        s[pos] == ' ' && pos + 1 < len && btk_ascii_letter(s[pos + 1])) {
-      pos += 2;
-      while (pos < len && btk_ascii_letter(s[pos])) pos++;
-    } else if (btk_ascii_letter(s[pos])) {
-      while (pos < len && btk_ascii_letter(s[pos])) pos++;
-    } else if (
-        s[pos] == ' ' && pos + 1 < len && btk_ascii_digit(s[pos + 1])) {
-      pos += 2;
-      while (pos < len && btk_ascii_digit(s[pos])) pos++;
-    } else if (btk_ascii_digit(s[pos])) {
-      while (pos < len && btk_ascii_digit(s[pos])) pos++;
-    } else if (
-        s[pos] == ' ' && pos + 1 < len && !btk_ascii_space(s[pos + 1]) &&
-        !btk_ascii_letter(s[pos + 1]) && !btk_ascii_digit(s[pos + 1])) {
-      pos += 2;
-      while (pos < len && !btk_ascii_space(s[pos]) &&
-             !btk_ascii_letter(s[pos]) && !btk_ascii_digit(s[pos])) pos++;
-    } else if (!btk_ascii_space(s[pos]) && !btk_ascii_letter(s[pos]) &&
-               !btk_ascii_digit(s[pos])) {
-      while (pos < len && !btk_ascii_space(s[pos]) &&
-             !btk_ascii_letter(s[pos]) && !btk_ascii_digit(s[pos])) pos++;
-    } else {
-      while (pos < len && btk_ascii_space(s[pos])) pos++;
-
-      if (pos < len && pos - start > 1) pos--;
-    }
-
-    int n = btk_encode_piece(tok, s + start, pos - start, piece_ids,
-                             BTK_MAX_INPUT_BYTES);
-    if (n < 0 || written + n > out_cap) return BTK_ERR_CAPACITY;
-    memcpy(out + written, piece_ids, (size_t)n * sizeof(uint16_t));
-    written += n;
-  }
-  return written;
-}
-#endif
-#endif
-
 static const char* const kDirName[6] = { "east", "west", "north", "south", "up", "down" };
 static const int8_t kDirDx[6] = {  1, -1,  0,  0,  0,  0 };
 static const int8_t kDirDy[6] = {  0,  0,  1, -1,  0,  0 };
@@ -1738,8 +945,6 @@ static const int8_t kDirDz[6] = {  0,  0,  0,  0,  1, -1 };
 #define WIFI_ATTEMPT      0
 #define WIFI_BACKOFF      1
 #define WIFI_UP           2
-
-#define AI_NF             22
 
 #define DUE(ts)   ((int32_t)((uint32_t)millis() - (uint32_t)(ts)) >= 0)
 
@@ -2950,7 +2155,6 @@ static char gMinerId[48];
 static bool gPrivFromConfig = false;
 static int64_t  gBalance = -1;
 static uint32_t gLastBalanceMs = 0;
-static bool gLlmReady = false;
 
 static WebSocketsClient webSocket;
 
@@ -3036,30 +2240,9 @@ static uint32_t gWifiAttemptMs = 0;
 static uint32_t gWifiBackoffMs = 0;
 static uint32_t gWifiRetryAtMs = 0;
 
-static float gW[AI_NF];
-static float gEps = AI_EPS_START;
-static float gWallHeat = 0.0f;
-static int   gPrevA = -1;
-static float gPrevPhi[AI_NF];
-static bool  gHasPrev = false;
-static int   gPrevDist = 0;
-static int8_t gLlmPref = -1;
-static bool  gLlmNeedScore = false;
 static uint8_t gNoPathCount = 0;
 static uint32_t gNextMoveMs = 0;
 static uint32_t gLastHbLogMs = 0;
-
-#if MCX_HAVE_LLM
-static Model gModel;
-static Scratch gScratch;
-static BpeTokenizer gBpe;
-static bool gModelLoaded = false, gBpeLoaded = false;
-static int gLlmStagedTensors = -1;
-
-static uint8_t* gLlmModelStorage = NULL;
-static uint8_t* gLlmTokenizerStorage = NULL;
-static uint8_t* gLlmScratchStorage = NULL;
-#endif
 
 static bool deriveIdentity(const char* privHexOverride) {
   const char* hx = privHexOverride;
@@ -3301,314 +2484,6 @@ static int bfsFirstStep(const int8_t s[3], const int8_t g[3], int out[3]) {
   return 1;
 }
 
-static void computeOpen(int open[6]) {
-  for (int d = 0; d < 6; d++)
-    open[d] = isOpen(gCur[0] + kDirDx[d], gCur[1] + kDirDy[d], gCur[2] + kDirDz[d]) ? 1 : 0;
-}
-
-static void aiFeatures(const int open[6], int a, float phi[AI_NF]) {
-  memset(phi, 0, sizeof(float) * AI_NF);
-  phi[a] = 1.0f;
-  if (open[a]) phi[6 + a] = 1.0f;
-  int dx = gGoal[0] - gCur[0];
-  int dy = gGoal[1] - gCur[1];
-  int dz = gGoal[2] - gCur[2];
-  int dot = dx * kDirDx[a] + dy * kDirDy[a] + dz * kDirDz[a];
-  phi[12 + a] = dot > 0 ? 1.0f : (dot < 0 ? -0.5f : 0.0f);
-  phi[18] = gWallHeat;
-  int oc = 0;
-  for (int i = 0; i < 6; i++) if (open[i]) oc++;
-  phi[19] = oc / 6.0f;
-  phi[20] = 1.0f;
-  phi[21] = (gLlmPref >= 0 && a == gLlmPref) ? 1.0f : 0.0f;
-}
-
-static float aiQ(const float phi[AI_NF]) {
-  float q = 0;
-  for (int i = 0; i < AI_NF; i++) q += gW[i] * phi[i];
-  return q;
-}
-
-static int aiChoose(int bfsDir, const int open[6]) {
-  bool explore = ((int)(esp_random() % 10000) < (int)(gEps * 10000.0f));
-  if (explore) {
-    float best = -1e30f; int bestA = -1;
-    float phi[AI_NF];
-    for (int d = 0; d < 6; d++) {
-      if (!open[d]) continue;
-      aiFeatures(open, d, phi);
-      float q = aiQ(phi);
-      if (q > best) { best = q; bestA = d; }
-    }
-    if (bestA >= 0) return bestA;
-  }
-  if (bfsDir >= 0 && open[bfsDir]) return bfsDir;
-
-  float best = -1e30f; int bestA = -1;
-  float phi[AI_NF];
-  for (int d = 0; d < 6; d++) {
-    if (!open[d]) continue;
-    aiFeatures(open, d, phi);
-    float q = aiQ(phi);
-    if (q > best) { best = q; bestA = d; }
-  }
-  return bestA;
-}
-
-static void aiLearn(float reward, bool terminal, const int openNext[6]) {
-  if (!gHasPrev) return;
-  gHasPrev = false;
-  float target = reward;
-  if (!terminal) {
-    float best = -1e30f;
-    float phi[AI_NF];
-    for (int d = 0; d < 6; d++) {
-      if (!openNext[d]) continue;
-      aiFeatures(openNext, d, phi);
-      float q = aiQ(phi);
-      if (q > best) best = q;
-    }
-    if (best > -1e29f) target += AI_GAMMA * best;
-  }
-  float err = target - aiQ(gPrevPhi);
-  if (err > 4.0f) err = 4.0f;
-  if (err < -4.0f) err = -4.0f;
-  for (int i = 0; i < AI_NF; i++) {
-    gW[i] += AI_LEARNING_RATE * err * gPrevPhi[i];
-    if (gW[i] > 4.0f) gW[i] = 4.0f;
-    if (gW[i] < -4.0f) gW[i] = -4.0f;
-  }
-  if (gEps > AI_EPS_MIN) {
-    gEps *= AI_EPS_DECAY;
-    if (gEps < AI_EPS_MIN) gEps = AI_EPS_MIN;
-  }
-}
-
-static int manhattan(const int8_t a[3], const int8_t b[3]) {
-  int dx = a[0] - b[0]; if (dx < 0) dx = -dx;
-  int dy = a[1] - b[1]; if (dy < 0) dy = -dy;
-  int dz = a[2] - b[2]; if (dz < 0) dz = -dz;
-  return dx + dy + dz;
-}
-
-#if MCX_HAVE_LLM
-static void* llmPsramAlloc(size_t n) {
-  if (n == 0) return NULL;
-  if (psramFound()) {
-    void* p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (p) return p;
-  }
-
-  if (n <= 64u * 1024u) return heap_caps_malloc(n, MALLOC_CAP_8BIT);
-  return NULL;
-}
-
-static void llmCleanupFailedInit() {
-  if (gLlmScratchStorage) { heap_caps_free(gLlmScratchStorage); gLlmScratchStorage = NULL; }
-  if (gLlmTokenizerStorage) { heap_caps_free(gLlmTokenizerStorage); gLlmTokenizerStorage = NULL; }
-  if (gLlmModelStorage) { heap_caps_free(gLlmModelStorage); gLlmModelStorage = NULL; }
-  memset(&gModel, 0, sizeof(gModel));
-  memset(&gScratch, 0, sizeof(gScratch));
-  memset(&gBpe, 0, sizeof(gBpe));
-  gModelLoaded = false;
-  gBpeLoaded = false;
-  gLlmStagedTensors = -1;
-  gLlmReady = false;
-}
-
-static bool llmInit() {
-  const uint8_t* modelBase = NULL;
-  size_t modelLen = 0;
-  const uint8_t* tokBase = NULL;
-  size_t tokLen = 0;
-
-#ifdef MCX_MODEL_IMAGE
-  modelBase = MCX_MODEL_IMAGE;
-  modelLen = MCX_MODEL_IMAGE_LEN;
-#endif
-#ifdef MCX_TOKENIZER_IMAGE
-  tokBase = MCX_TOKENIZER_IMAGE;
-  tokLen = MCX_TOKENIZER_IMAGE_LEN;
-#endif
-
-  mcxStage(STAGE_FS_MOUNT);
-  logf_("LLM", "mounting LittleFS for model assets...");
-  bool fsOk = (!modelBase || !tokBase) ? LittleFS.begin(false) : false;
-  mcxFeedWdt();
-  logf_("LLM", "LittleFS mount %s", fsOk ? "ok" : "failed/skipped");
-  if (fsOk) {
-
-    if (!modelBase) {
-      File f = LittleFS.open(AI_MODEL_FS_PATH, "r");
-      if (f) {
-        size_t n = f.size();
-        if (n == 0 || n > 32u * 1024u * 1024u) {
-          logf_("LLM", "model size invalid (%u bytes); LLM disabled", (unsigned)n);
-        } else {
-          uint8_t* buf = (uint8_t*)llmPsramAlloc(n);
-          if (buf && f.read(buf, n) == n) {
-            modelBase = buf; modelLen = n; gLlmModelStorage = buf;
-          } else {
-            if (buf) heap_caps_free(buf);
-            logf_("LLM", "model read failed (%s)", AI_MODEL_FS_PATH);
-          }
-        }
-        f.close();
-      }
-    }
-    if (!tokBase) {
-      File f = LittleFS.open(AI_TOKENIZER_FS_PATH, "r");
-      if (f) {
-        size_t n = f.size();
-        if (n == 0 || n > 4u * 1024u * 1024u) {
-          logf_("LLM", "tokenizer size invalid (%u bytes); LLM disabled", (unsigned)n);
-        } else {
-          uint8_t* buf = (uint8_t*)llmPsramAlloc(n);
-          if (buf && f.read(buf, n) == n) {
-            tokBase = buf; tokLen = n; gLlmTokenizerStorage = buf;
-          } else {
-            if (buf) heap_caps_free(buf);
-            logf_("LLM", "tokenizer read failed (%s)", AI_TOKENIZER_FS_PATH);
-          }
-        }
-        f.close();
-      }
-    }
-  }
-
-  (void)modelLen; (void)tokLen;
-
-  if (!modelBase || !tokBase) {
-    logf_("LLM", "no model/tokenizer assets - built-in learner only "
-                  "(see header: mcx_ai_assets.h or LittleFS)");
-    llmCleanupFailedInit(); return false;
-  }
-
-  memset(&gModel, 0, sizeof(gModel));
-  int rc = llm_load(modelBase, modelLen, &gModel);
-  if (rc != 0) {
-    logf_("LLM", "llm_load failed rc=%d (magic PLE expected)", rc);
-    llmCleanupFailedInit(); return false;
-  }
-  if (bpe_tokenizer_load(tokBase, tokLen, &gBpe) != 0) {
-    logf_("LLM", "BTK1 tokenizer load failed");
-    llmCleanupFailedInit(); return false;
-  }
-  if (gBpe.active_vocab > (uint32_t)gModel.c.vocab ||
-      gBpe.active_vocab > (uint32_t)gModel.out_vocab) {
-    logf_("LLM", "tokenizer vocab (%u) exceeds model input/output vocab (%d/%d)",
-          (unsigned)gBpe.active_vocab, gModel.c.vocab, gModel.out_vocab);
-    llmCleanupFailedInit(); return false;
-  }
-
-  int D = gModel.c.dim, L = gModel.c.n_layers, P = gModel.c.ple_dim;
-  int F = gModel.c.ffn, S = gModel.c.seq_len, V = gModel.out_vocab;
-  size_t floats =
-      (size_t)D +                (size_t)D +
-      (size_t)3 * D +          (size_t)D +
-      (size_t)F +               (size_t)(F > P ? F : P) +
-      (size_t)2 * L * P +
-      (size_t)(L * P > D ? L * P : D) +
-      (size_t)V +           (size_t)S +
-      (size_t)2 * L * S * D;
-  if (floats > SIZE_MAX / sizeof(float) || floats * sizeof(float) > 16u * 1024u * 1024u) {
-    logf_("LLM", "scratch requirement exceeds ESP safety cap; learner-only mode");
-    llmCleanupFailedInit(); return false;
-  }
-  uint8_t* mem = (uint8_t*)llmPsramAlloc(floats * sizeof(float));
-  if (!mem) {
-    logf_("LLM", "scratch alloc failed (%u bytes)", (unsigned)(floats * sizeof(float)));
-    llmCleanupFailedInit(); return false;
-  }
-  gLlmScratchStorage = mem;
-  float* f = (float*)mem;
-  gScratch.x = f; f += D;
-  gScratch.h = f; f += D;
-  gScratch.qkv = f; f += 3 * D;
-  gScratch.att = f; f += D;
-  gScratch.g1 = f; f += F;
-  gScratch.g2 = f; f += (F > P ? F : P);
-  gScratch.ple = f; f += (size_t)L * P;
-  gScratch.tmpP = f; f += (size_t)L * P;
-  gScratch.trow = f; f += (L * P > D ? L * P : D);
-  gScratch.logits = f; f += V;
-  gScratch.scores = f; f += S;
-  gScratch.kcache = f; f += (size_t)L * S * D;
-  gScratch.vcache = f;
-
-#if AI_LLM_INT8
-  if (psramFound()) {
-    gLlmStagedTensors = llm_stage_core_int8_alloc(&gModel, llmPsramAlloc);
-    logf_("LLM", "int8 staging: %d/%d tensors", gLlmStagedTensors,
-          llm_core_stage_count(&gModel));
-  }
-#endif
-
-  gModelLoaded = gBpeLoaded = true;
-  logf_("LLM", "READY: D=%d L=%d H=%d F=%d P=%d S=%d V=%d scratch=%uKB%s",
-        D, L, gModel.c.n_heads, F, P, S, V,
-        (unsigned)(floats * sizeof(float) / 1024),
-        psramFound() ? " (PSRAM)" : "");
-  return true;
-}
-
-static float llmTokenLogProb(const float* logits, int vocab, int token) {
-  if (!logits || vocab <= 0 || token < 0 || token >= vocab) return -INFINITY;
-  float mx = logits[0];
-  for (int i = 1; i < vocab; ++i) if (logits[i] > mx) mx = logits[i];
-  double sum = 0.0;
-  for (int i = 0; i < vocab; ++i) sum += exp((double)logits[i] - (double)mx);
-  if (!(sum > 0.0) || !isfinite(sum)) return -INFINITY;
-  return (float)((double)logits[token] - (double)mx - log(sum));
-}
-
-static int llmScoreDirections() {
-  mcxStage(STAGE_LLM_SCORE);
-  if (!gLlmReady || !gModelLoaded || !gBpeLoaded) return -1;
-  const int S = gModel.c.seq_len, V = gModel.out_vocab;
-  if (S < 4 || V <= 0) return -1;
-  uint16_t ids[256];
-  int promptN = bpe_encode_ascii(&gBpe, AI_LLM_PROMPT, ids, 256);
-  if (promptN < 1) { logf_("LLM", "prompt tokenize failed rc=%d", promptN); return -1; }
-  if (promptN > S - 2) promptN = S - 2;
-  if (promptN < 1) return -1;
-  for (int p = 0; p < promptN; p++) {
-    if ((int)ids[p] >= gModel.c.vocab) return -1;
-    llm_forward(&gModel, ids[p], p, &gScratch);
-    if ((p & 3) == 0) esp_task_wdt_reset();
-  }
-
-  float bestScore = -INFINITY;
-  int bestDir = -1;
-  uint32_t t0 = millis();
-  for (int d = 0; d < 6; d++) {
-    char cand[16];
-    snprintf(cand, sizeof(cand), " %s", kDirName[d]);
-    uint16_t cid[8];
-    int cn = bpe_encode_ascii(&gBpe, cand, cid, 8);
-    if (cn <= 0 || promptN + cn >= S) continue;
-    bool idsOk = true;
-    for (int i = 0; i < cn; ++i) if ((int)cid[i] >= V || (int)cid[i] >= gModel.c.vocab) idsOk = false;
-    if (!idsOk) continue;
-    float score = 0.0f;
-    for (int i = 0; i < cn; ++i) {
-      const float* logits = gScratch.logits;
-      score += llmTokenLogProb(logits, V, (int)cid[i]);
-      if (i + 1 < cn) llm_forward(&gModel, (int)cid[i], promptN + i, &gScratch);
-      esp_task_wdt_reset();
-    }
-    score /= (float)cn;
-    if (isfinite(score) && score > bestScore) { bestScore = score; bestDir = d; }
-
-    for (int p = 0; p < promptN; ++p) llm_forward(&gModel, ids[p], p, &gScratch);
-  }
-  logf_("LLM", "direction prior -> %s (mean logp %.3f, %lums)",
-        bestDir >= 0 ? kDirName[bestDir] : "none", (double)bestScore,
-        (unsigned long)(millis() - t0));
-  return bestDir;
-}
-#endif
-
 static bool wsSend(const char* json, size_t len) {
   if (!json || len == 0 || len > MCX_MAX_JSON_BYTES || !gWsUp) return false;
   if (!mcxValidUtf8((const uint8_t*)json, len)) {
@@ -3777,7 +2652,6 @@ static void doReconnect(const char* why) {
   if (gChalOuterInit) { mbedtls_sha256_free(&gChalOuter); gChalOuterInit = false; }
   gPowPending = false;
   gPowSolved = false;
-  gHasPrev = false;
   gMazeAskDone = false;
   gPhase = PH_WS;
   webSocket.disconnect();
@@ -4222,11 +3096,8 @@ static void applySealedSetFull(JsonVariantConst arr) {
 }
 
 static void resetRoundState(bool newMaze) {
-  gHasPrev = false;
-  gPrevA = -1;
+  (void)newMaze;
   gNoPathCount = 0;
-  gEps = AI_EPS_START;
-  if (newMaze) gLlmNeedScore = true;
 }
 
 static void diagDumpVal(const char* name, JsonVariantConst v) {
@@ -4267,7 +3138,6 @@ static void handleMazeInit(JsonDocument& doc) {
   gHasMaze = true;
   gPhase = PH_MINE;
   gAwait = AWAIT_NONE;
-  gWallHeat = 0;
   resetRoundState(true);
   gNextMoveMs = millis();
   logf_("MAZE", "maze_init dim=%d start=(%d,%d,%d) goal=(%d,%d,%d) nonce=%lld growth=%lld",
@@ -4306,7 +3176,6 @@ static void handleMazeState(JsonDocument& doc) {
   gAwait = AWAIT_NONE;
   gAwaitFails = 0;
 
-  gHasPrev = false;
   if ((int32_t)(gNextMoveMs - millis()) < 0) gNextMoveMs = millis();
   logf_("SYNC", "resynced pos=(%d,%d,%d) goal=(%d,%d,%d) nonce=%lld growth=%lld",
         gCur[0], gCur[1], gCur[2], gGoal[0], gGoal[1], gGoal[2],
@@ -4357,11 +3226,6 @@ static void handleMoveAck(JsonDocument& doc) {
       applyWallList(doc["sealed_walls"].as<JsonVariantConst>(), 1, "sealed");
       setGhostFrom(doc["ghost"], size);
 
-      int open[6];
-      computeOpen(open);
-      const float reward = goalCaught ? AI_R_GOAL : (caught ? AI_R_GHOST : 0.0f);
-      aiLearn(reward, true, open);
-      gWallHeat *= 0.9f;
       resetRoundState(true);
       gHasMaze = true;
       gPhase = PH_MINE;
@@ -4398,29 +3262,15 @@ static void handleMoveAck(JsonDocument& doc) {
       applyWallList(st["opened_walls"].as<JsonVariantConst>(), 0, "opened");
     }
 
-    int open[6];
-    computeOpen(open);
-    float reward = 0.0f;
-    bool terminal = false;
-    if (caught) {
-
-      reward = AI_R_GHOST;
-      terminal = true;
-    } else if (goalMoved) {
-      reward = 0.0f;
-    } else {
-      const int d = manhattan(gCur, gGoal);
-      reward = (gPrevDist > d) ? AI_R_REWARD_STEP :
-               ((gPrevDist < d) ? -AI_R_REWARD_STEP : 0.0f);
-    }
-    aiLearn(reward, terminal, open);
-    gWallHeat *= 0.9f;
+    (void)goalMoved;
+    logf_("MOVE", "accepted pos=(%d,%d,%d) goal=(%d,%d,%d) dim=%d nonce=%lld growth=%lld%s",
+          gCur[0], gCur[1], gCur[2], gGoal[0], gGoal[1], gGoal[2], gDim,
+          (long long)gNonce, (long long)gGrowth, caught ? " caught" : "");
     if (caught) requestResync("caught ack without replacement maze");
     gNextMoveMs = millis() + MOVE_PACING_MS;
   } else {
 
     if (st.isNull() || st["position"].isNull()) {
-      gHasPrev = false;
       logf_("MOVE", "rejected: %s; syncing authoritative maze state",
             msg[0] ? msg : "unknown reason");
       requestResync("rejected move has no authoritative position");
@@ -4455,16 +3305,9 @@ static void handleMoveAck(JsonDocument& doc) {
       }
       logf_("MOVE", "nonce resync -> %lld", (long long)gNonce);
       applySealedSetFull(doc["sealed_walls"].as<JsonVariantConst>());
-      int open[6];
-      computeOpen(open);
-      aiLearn(AI_R_REJECT, false, open);
       gNextMoveMs = millis();
     } else {
       applySealedSetFull(doc["sealed_walls"].as<JsonVariantConst>());
-      int open[6];
-      computeOpen(open);
-      aiLearn(AI_R_REJECT, false, open);
-      gWallHeat = 1.0f;
       logf_("MOVE", "rejected: %s", msg);
       gNextMoveMs = millis() + MOVE_PACING_MS;
     }
@@ -4506,10 +3349,6 @@ static void handleWallHit(JsonDocument& doc) {
   gPowNonce = 0;
   gPowStartMs = millis();
 
-  int open[6];
-  computeOpen(open);
-  aiLearn(AI_R_WALL, false, open);
-  gWallHeat = 1.0f;
   logf_("POW", "wall hit, difficulty=%d", gPowDiff);
 }
 
@@ -4544,8 +3383,7 @@ static void handleWallSolved(JsonDocument& doc) {
     setGhostFrom(doc["ghost"], size);
     gHasMaze = true;
     if (gPhase != PH_MINE) gPhase = PH_MINE;
-    gHasPrev = false;
-    gNoPathCount = 0;
+      gNoPathCount = 0;
     if (caught) resetRoundState(true);
     logf_("SYNC", "adopted post-solve pos=(%d,%d,%d) goal=(%d,%d,%d)",
           gCur[0], gCur[1], gCur[2], gGoal[0], gGoal[1], gGoal[2]);
@@ -4993,8 +3831,7 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
       gChalPending = false;
       if (gChalOuterInit) { mbedtls_sha256_free(&gChalOuter); gChalOuterInit = false; }
       gPowPending = false;
-      gHasPrev = false;
-      gMazeAskDone = false;
+          gMazeAskDone = false;
       gPhase = PH_WS;
 
       logf_("WS", "disconnected (wasUp=%d)", wasUp ? 1 : 0);
@@ -5168,10 +4005,10 @@ static void heapWatchdog(uint32_t now) {
   }
   if (gPhase == PH_MINE && (now - gLastHbLogMs) > 30000) {
     gLastHbLogMs = now;
-    logf_("HB", "heap=%u largest=%u stackfree=%u stage=%s pos=(%d,%d,%d) nonce=%lld eps=%.2f",
+    logf_("HB", "heap=%u largest=%u stackfree=%u stage=%s pos=(%d,%d,%d) nonce=%lld",
           (unsigned)h, (unsigned)ESP.getMaxAllocHeap(),
           (unsigned)uxTaskGetStackHighWaterMark(NULL), mcxStageName(gRtcStage),
-          gCur[0], gCur[1], gCur[2], (long long)gNonce, (double)gEps);
+          gCur[0], gCur[1], gCur[2], (long long)gNonce);
   }
 }
 
@@ -5300,14 +4137,6 @@ static void miningTick(uint32_t now) {
 
   if (gPowPending) return;
 
-#if MCX_HAVE_LLM
-  if (gLlmNeedScore) {
-    gLlmNeedScore = false;
-    if (gLlmReady) gLlmPref = (int8_t)llmScoreDirections();
-    else gLlmPref = -1;
-  }
-#endif
-
   if ((int32_t)(now - gNextMoveMs) < 0) return;
 
   clearBfsModes();
@@ -5364,39 +4193,29 @@ static void miningTick(uint32_t now) {
     if (kDirDx[d] == dx && kDirDy[d] == dy && kDirDz[d] == dz) { bfsDir = d; break; }
   if (bfsDir < 0) { clearBfsModes(); gNextMoveMs = now + 1000; return; }
 
-  int open[6];
-  computeOpen(open);
-  int dir = aiChoose(bfsDir, open);
-  if (dir < 0) { clearBfsModes(); gNextMoveMs = now + 500; return; }
+  int dir = bfsDir;
 
   const int targetX = gCur[0] + kDirDx[dir];
   const int targetY = gCur[1] + kDirDy[dir];
   const int targetZ = gCur[2] + kDirDz[dir];
   if (!inBounds(targetX, targetY, targetZ) || !isOpen(targetX, targetY, targetZ)) {
-    gHasPrev = false;
     clearBfsModes();
     requestResync("planner selected invalid local step");
     gNextMoveMs = millis() + 1000;
     return;
   }
 
-  gPrevA = dir;
-  aiFeatures(open, dir, gPrevPhi);
-  gHasPrev = true;
-  gPrevDist = manhattan(gCur, gGoal);
-
   if (!sendMove(dir)) {
-    gHasPrev = false;
     clearBfsModes();
     gNextMoveMs = now + 1000;
     return;
   }
   gAwait = AWAIT_MOVE;
   gAwaitStartMs = now;
-  logf_("MOVE", "-> %s from=(%d,%d,%d) to=(%d,%d,%d) dim=%d bfs=%s eps=%.2f llm=%d",
+  logf_("MOVE", "-> %s from=(%d,%d,%d) to=(%d,%d,%d) goal=(%d,%d,%d) dim=%d nonce=%lld",
         kDirName[dir], gCur[0], gCur[1], gCur[2],
-        targetX, targetY, targetZ, gDim, kDirName[bfsDir],
-        (double)gEps, (int)gLlmPref);
+        targetX, targetY, targetZ, gGoal[0], gGoal[1], gGoal[2], gDim,
+        (long long)gNonce);
   clearBfsModes();
 }
 
@@ -5450,7 +4269,7 @@ void setup() {
 
     if (gRtcPanicBoots >= 3) {
       gSafeMode = true;
-      logf_("BOOT", "SAFE MODE: %u panic boots - LLM off, local maze gen off, 10s startup backoff",
+      logf_("BOOT", "SAFE MODE: %u panic boots - local maze gen off, 10s startup backoff",
             (unsigned)gRtcPanicBoots);
       for (int i = 0; i < 10; i++) delay(1000);
     }
@@ -5502,22 +4321,6 @@ void setup() {
   logf_("NTP", "configTime done (sync in background)");
   gNtpWaitStartMs = millis();
   gPhase = PH_WIFI;
-
-#if MCX_HAVE_LLM
-  mcxStage(STAGE_LLM_INIT);
-  if (gSafeMode) { gLlmReady = false; logf_("LLM", "disabled by safe mode"); }
-  else if (!psramFound()) {
-
-    gLlmReady = false;
-    logf_("LLM", "no PSRAM - skipping LLM/LittleFS init, learner-only mode");
-  } else {
-    logf_("LLM", "initialising LLM (PSRAM present)...");
-    gLlmReady = llmInit();
-    mcxFeedWdt();
-  }
-#else
-  logf_("LLM", "headers not found - learner-only mode");
-#endif
 
   webSocket.onEvent(onWsEvent);
 
