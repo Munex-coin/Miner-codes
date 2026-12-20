@@ -388,6 +388,12 @@ DEFAULT_SETTINGS = {
 # node_list.py (same folder as this file) to add fallback nodes.
 SEED_NODE_IP = "62.83.173.198"
 FALLBACK_NODE = "ws://62.83.173.198:8080/ws"
+# Typing r at the startup prompt asks this registry for the best online
+# node; the seed above stays the fallback when it cannot be reached.
+REGISTRY_URL = "https://munex-registry.munex.workers.dev/nodes"
+REGISTRY_FETCH_TIMEOUT = 5.0
+REGISTRY_PROBE_TIMEOUT = 3.0
+REGISTRY_PROBE_LIMIT = 12
 WS_PATH = "/ws"
 WS_DEFAULT_PORT = 8080
 
@@ -6323,7 +6329,8 @@ def _normalize_node_input(raw):
     """Normalize a typed node answer for the startup prompt.
 
     Returns (kind, value): kind is "keep" (blank), "default" (d/D, use
-    the seed node 62.83.173.198), "auto" (clear the
+    the seed node 62.83.173.198), "registry" (r/R, pick the best
+    online node from the registry), "auto" (clear the
     saved node, back to the node_list.py fallback), "url" (value is the
     ws/wss URL to save), or "invalid" (value is a plain error message).
     Accepts a bare IP/host (ws://<host>:8080/ws), host:port
@@ -6334,6 +6341,8 @@ def _normalize_node_input(raw):
         return "keep", None
     if s.lower() == "d":
         return "default", FALLBACK_NODE
+    if s.lower() == "r":
+        return "registry", None
     if s.lower() == "auto":
         return "auto", None
     if any(ch.isspace() for ch in s):
@@ -6415,13 +6424,172 @@ def _save_node_url(settings, url):
     save_settings(settings)
 
 
+def _registry_int(node, keys):
+    for k in keys:
+        v = node.get(k)
+        if isinstance(v, bool):
+            continue
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _parse_registry_nodes(payload):
+    """Online-node entries from a registry /nodes payload, best first.
+
+    Accepts {"nodes": [...]} or a bare list. Each entry needs a ws://
+    (port-forwarded IP/host) or wss:// (tunnel) URL in ws_url/url/
+    tunnel_url, or a bare ip/host. Ranking: highest height, then most
+    miners, then registry-probed, then most peers. Offline entries and
+    anything that is not a valid node URL are dropped."""
+    nodes = payload.get("nodes") if isinstance(payload, dict) else payload
+    if not isinstance(nodes, list):
+        return []
+    by_url = {}
+    for n in nodes:
+        if not isinstance(n, dict):
+            continue
+        online = n.get("online")
+        if online is None:
+            status = str(n.get("status") or "").strip().lower()
+            online = status in ("online", "up", "ok") if status else True
+        if online is not True:
+            continue
+        raw = ""
+        for k in ("ws_url", "tunnel_url", "wss_url", "miner_url", "url"):
+            if n.get(k):
+                raw = str(n[k]).strip()
+                break
+        if not raw:
+            host = str(n.get("ip") or n.get("host") or "").strip()
+            if not host:
+                continue
+            port = _registry_int(n, ("ws_port", "port"))
+            raw = host if not port else "%s:%d" % (host, port)
+        kind, url = _normalize_node_input(raw)
+        if kind != "url":
+            continue
+        entry = {
+            "url": url,
+            "height": _registry_int(n, ("height", "chain_height",
+                                        "block_height", "tip_height")),
+            "miners": _registry_int(n, ("miners", "miners_active",
+                                        "active_miners", "miner_count")),
+            "peers": _registry_int(n, ("peers", "peer_count",
+                                       "peers_active")),
+            "probed": n.get("probed") is True,
+        }
+        key = (entry["height"] if entry["height"] is not None else -1,
+               entry["miners"] if entry["miners"] is not None else -1,
+               1 if entry["probed"] else 0,
+               entry["peers"] if entry["peers"] is not None else -1)
+        entry["rank"] = key
+        old = by_url.get(url)
+        if old is None or key > old["rank"]:
+            by_url[url] = entry
+    return sorted(by_url.values(),
+                  key=lambda e: (e["rank"], e["url"]), reverse=True)
+
+
+def _fetch_registry_payload(url=REGISTRY_URL,
+                            timeout=REGISTRY_FETCH_TIMEOUT):
+    """GET the registry /nodes JSON. https only (http for a local test
+    registry on loopback); response capped at 1 MB."""
+    from urllib.parse import urlparse
+    import urllib.request
+    u = urlparse(url)
+    host = (u.hostname or "").lower()
+    if not (u.scheme == "https" and host) and not (
+            u.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")):
+        raise ValueError("registry URL must be https://")
+    req = urllib.request.Request(
+        url, headers={"Accept": "application/json",
+                      "User-Agent": "Munex-PC-Miner"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as resp:
+        status = getattr(resp, "status", 200)
+        if status != 200:
+            raise OSError("registry HTTP %s" % status)
+        body = resp.read(1_000_001)
+    if len(body) > 1_000_000:
+        raise ValueError("registry response too large")
+    return json.loads(body.decode("utf-8"))
+
+
+def _probe_node_url(url, timeout=REGISTRY_PROBE_TIMEOUT):
+    """True if a TCP (ws://) or TLS (wss:// tunnel) connection to the
+    node opens. No WebSocket handshake, no registration."""
+    from urllib.parse import urlparse
+    writer = None
+    try:
+        u = urlparse(url)
+        host = u.hostname
+        if not host:
+            return False
+        port = u.port or (443 if u.scheme == "wss" else WS_DEFAULT_PORT)
+        writer = socket.create_connection((host, port), timeout=timeout)
+        writer.settimeout(timeout)
+        if u.scheme == "wss":
+            import ssl
+            writer = ssl.create_default_context().wrap_socket(
+                writer, server_hostname=host)
+        return True
+    except Exception:
+        return False
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+
+def _choose_registry_node(fetch=None, probe=None):
+    """Best reachable online registry node, or the seed fallback.
+
+    Returns (url, detail). Candidates are probed concurrently and the
+    highest-ranked one that answers wins, so a dead top entry does not
+    get saved. Any registry failure (down, bad JSON, no online node,
+    none reachable) falls back to the seed node; this never raises."""
+    fetch = fetch or _fetch_registry_payload
+    probe = probe or _probe_node_url
+    try:
+        entries = _parse_registry_nodes(fetch())
+    except Exception as e:
+        return FALLBACK_NODE, "registry unreachable (%s: %s)" % (
+            type(e).__name__, e)
+    if not entries:
+        return FALLBACK_NODE, "registry listed no online node"
+    head = entries[:REGISTRY_PROBE_LIMIT]
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(head)) as pool:
+            reachable = list(pool.map(lambda e: probe(e["url"]), head))
+    except Exception:
+        reachable = [probe(e["url"]) for e in head]
+    for entry, ok in zip(head, reachable):
+        if ok:
+            bits = []
+            if entry["height"] is not None:
+                bits.append("height %d" % entry["height"])
+            if entry["miners"] is not None:
+                bits.append("%d miners" % entry["miners"])
+            if entry["probed"]:
+                bits.append("probed")
+            return entry["url"], ", ".join(bits) or "online"
+    return FALLBACK_NODE, "no registry node answered a probe"
+
+
 def _prompt_node_url(settings):
     """Ask which node to use, interactive terminals only.
 
     Blank keeps the current saved node (or the node_list.py fallback
     when none is saved). A typed IP/host/URL is saved as node_url.
-    Typing "d" uses the default seed node 62.83.173.198. Typing
-    "auto" clears the saved node and returns to the
+    Typing "d" uses the default seed node 62.83.173.198. Typing "r"
+    picks the best online node from the registry (seed fallback) and
+    saves it. Typing "auto" clears the saved node and returns to the
     node_list.py fallback (seed node by default).
     Non-TTY stdin (pipes, automation) never prompts and never stalls."""
     try:
@@ -6436,10 +6604,11 @@ def _prompt_node_url(settings):
     print("  Press Enter to keep it, type a node IP/host/URL to change it")
     print("  (example: 216.82.17.91  or  ws://216.82.17.91:8080/ws  or a wss:// tunnel link),")
     print("  [input d = default seed node 62.83.173.198]")
+    print("  [input r = registry: best online node, seed fallback]")
     print("  or type auto to clear the saved node and use the node_list.py fallback.")
     while True:
         try:
-            ans = input(f"{_c(CYN, 'Node IP/host/URL [d = default seed 62.83.173.198, Enter = keep current]: ')}{RST}")
+            ans = input(f"{_c(CYN, 'Node IP/host/URL [d = default seed 62.83.173.198, r = registry, Enter = keep current]: ')}{RST}")
         except (EOFError, KeyboardInterrupt):
             print(f"  Keeping current node: {_c(CYN, shown)}{RST}")
             return
@@ -6451,6 +6620,15 @@ def _prompt_node_url(settings):
             _save_node_url(settings, value)
             print(f"  Using default seed node: {_c(CYN, value)}{RST} (saved for next time)")
             return
+        if kind == "registry":
+            print("  Asking the registry for the best online node...")
+            url, detail = _choose_registry_node()
+            _save_node_url(settings, url)
+            if url == FALLBACK_NODE and detail.startswith(("registry", "no registry")):
+                print(f"  {_c(YLW, detail + ' - using default seed node:')}{RST} {_c(CYN, url)}{RST} (saved for next time)")
+            else:
+                print(f"  Using registry node: {_c(CYN, url)}{RST} ({detail}; saved for next time)")
+            return
         if kind == "auto":
             _save_node_url(settings, "")
             print(f"  Saved node cleared. Using {_c(CYN, 'auto (node_list.py fallback)')}{RST}")
@@ -6460,7 +6638,7 @@ def _prompt_node_url(settings):
             print(f"  Using node: {_c(CYN, value)}{RST} (saved for next time)")
             return
         print(f"{_c(RED, '  Not a valid node: ' + value + '.')}{RST} "
-              f"Try an IP like 216.82.17.91, a ws:// or wss:// URL, d for default seed 62.83.173.198, auto, or Enter to keep current.")
+              f"Try an IP like 216.82.17.91, a ws:// or wss:// URL, d for default seed 62.83.173.198, r for the registry, auto, or Enter to keep current.")
 
 async def main():
     parser = argparse.ArgumentParser(description="PC Miner — Official MCX PoG Miner")
