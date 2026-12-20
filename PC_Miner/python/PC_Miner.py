@@ -1213,13 +1213,82 @@ def _wall_keeps_connected_bidir(open_wo_c, size, x, y, z, masks):
 # maze on any mismatch or failure. The node still generates for
 # verification (cached) exactly as today.
 # ---------------------------------------------------------------------------
+# MINER-CACHE-1: a giant maze (size 52) takes 43-47 s to generate.
+# maze_init, every maze_state resync and every reconnect used to
+# regenerate the IDENTICAL maze (same seed/size/root), and the sync
+# event was only set after generation -- so each 5 s get_maze_state
+# re-send queued another 43 s generation and the miner looped
+# move-timeout -> resync -> regen forever. Cache by
+# (seed,size,density,turb), single-flight concurrent callers, store
+# immutable flat bytes and materialise a fresh mutable dense copy
+# per hit (sealed-wall handling mutates self.maze).
+import threading as _threading
+from collections import OrderedDict as _OrderedDict
+_LOCAL_GEN_CACHE = _OrderedDict()   # key -> (flat_bytes, root)
+_LOCAL_GEN_INFLIGHT = {}            # key -> [Event, result_or_None]
+_LOCAL_GEN_LOCK = _threading.Lock()
+_LOCAL_GEN_CACHE_MAX = 4
+_LOCAL_GEN_STATS = {"generated": 0, "cache_hits": 0, "singleflight_waits": 0}
+
+def _dense_from_flat(flat, size):
+    maze = []
+    i = 0
+    for _z in range(size):
+        plane = []
+        for _y in range(size):
+            plane.append([bool(b) for b in flat[i:i + size]])
+            i += size
+        maze.append(plane)
+    return maze
+
 def _local_gen_dense(seed_hex, size, density_ppm, turb_ppm):
-    """Generate a maze locally. Returns (dense_maze, root_hex) or None."""
+    """Generate a maze locally. Returns (dense_maze, root_hex) or None.
+    Cached + single-flight: repeat calls with the same seed/size
+    (maze_init / maze_state / reconnect) return in milliseconds."""
     try:
-        _sp = _generate_maze_pure(seed_hex, size, density_ppm, turb_ppm)
-        return (sparse_to_dense(_sp), _local_maze_root(_sp))
+        key = (str(seed_hex).lower(), int(size), int(density_ppm), int(turb_ppm))
     except Exception:
         return None
+    while True:
+        with _LOCAL_GEN_LOCK:
+            hit = _LOCAL_GEN_CACHE.get(key)
+            if hit is not None:
+                _LOCAL_GEN_CACHE.move_to_end(key)
+                _LOCAL_GEN_STATS["cache_hits"] += 1
+                flat, root = hit
+                return (_dense_from_flat(flat, key[1]), root)
+            slot = _LOCAL_GEN_INFLIGHT.get(key)
+            if slot is None:
+                slot = [_threading.Event(), None]
+                _LOCAL_GEN_INFLIGHT[key] = slot
+                break  # we are the generator
+            _LOCAL_GEN_STATS["singleflight_waits"] += 1
+        slot[0].wait()  # another thread is generating this exact maze
+        if slot[1] is not None:
+            flat, root = slot[1]
+            return (_dense_from_flat(flat, key[1]), root)
+        # generator failed: loop and retry as generator
+    try:
+        _sp = _generate_maze_pure(seed_hex, size, density_ppm, turb_ppm)
+        dense = sparse_to_dense(_sp)
+        root = _local_maze_root(_sp)
+        flat = bytes(1 if dense[z][y][x] else 0
+                     for z in range(key[1]) for y in range(key[1])
+                     for x in range(key[1]))
+        with _LOCAL_GEN_LOCK:
+            _LOCAL_GEN_CACHE[key] = (flat, root)
+            _LOCAL_GEN_CACHE.move_to_end(key)
+            while len(_LOCAL_GEN_CACHE) > _LOCAL_GEN_CACHE_MAX:
+                _LOCAL_GEN_CACHE.popitem(last=False)
+            _LOCAL_GEN_STATS["generated"] += 1
+            slot[1] = (flat, root)
+        return (dense, root)
+    except Exception:
+        return None
+    finally:
+        with _LOCAL_GEN_LOCK:
+            _LOCAL_GEN_INFLIGHT.pop(key, None)
+        slot[0].set()
 
 def _gc_build_draw_response(data, miner_id, dense, root):
     """GIVE-CHECK: build draw_response from a locally drawn maze.
@@ -3794,7 +3863,7 @@ class PCMiner:
         # CPU-TARGET-3: worker processes (GIL bypass). proc_workers: None=auto
         # (cores-1 when >=3 cores), 0=off, N>=1=forced.
         if proc_workers is None:
-            _auto = max(1, min(32, self._cpu_cores - 1))
+            _auto = max(1, min(8, self._cpu_cores - 1))  # MINER-CACHE-1: x32 procs starved maze gen/nav
             _pw = _auto if _auto >= 2 else 0
         else:
             _pw = max(0, int(proc_workers))
@@ -3803,7 +3872,7 @@ class PCMiner:
         self._cpu_below_key = None
         self._cpu_below_at = 0.0
         if self._pool is not None:
-            self._cpu_max_pow = max(self._cpu_max_pow, self._pool.workers)
+            self._cpu_max_pow = max(self._cpu_max_pow, min(8, self._pool.workers))
         self.cpu_percent = _clamp_cpu_percent(
             cpu_percent if cpu_percent is not None else 50)
         self._cpu_intensity = 0.5
@@ -4688,7 +4757,7 @@ class PCMiner:
         except (TypeError, ValueError):
             f = 0.0
         if isinstance(self.dqn, D3QNAgent):
-            return int(64 + f * (4096 - 64))
+            return int(64 + f * (1024 - 64))  # MINER-CACHE-1: 4096 starved giant-maze gen
         return int(32 + f * 64)
 
     def _note_agreement(self, state, action):
@@ -4796,7 +4865,7 @@ class PCMiner:
                 _t0 = time.perf_counter()
                 if isinstance(self.dqn, D3QNAgent):
                     try:
-                        self._synth_demos(int(128 + _inten * 896))
+                        self._synth_demos(int(64 + _inten * 192))
                     except Exception as _e:
                         log(f"Synthetic demos failed: {type(_e).__name__}: {_e}", "warning", "dqn0")
                     for _ in range(1 + int(_inten * 3)):
@@ -5787,7 +5856,12 @@ class PCMiner:
         if msg_type == "maze_init":
             self.block_id = data["block_id"]
             self.size = data["size"]
+            _prev_maze, _prev_root = self.maze, getattr(self, "_maze_root", None)
             self.maze = _maze_from_wire(data["maze"], data.get("size"))
+            _init_same = bool(data.get("maze_root") and data.get("maze_root") == _prev_root
+                              and _prev_maze and len(_prev_maze) == int(data.get("size") or 0))
+            if _init_same:
+                self.maze = _prev_maze  # MINER-CACHE-1: reconnect, same maze
             self.start = tuple(data["start"])
             self.current = self.start
             self.goal = tuple(data["goal"])
@@ -5807,7 +5881,7 @@ class PCMiner:
             # R63: generate the maze locally from the seed the
             # node sent, verify against the node-sent maze_root, fall back
             # to the node-sent maze on any mismatch/failure.
-            if getattr(self, "local_gen_enabled", True) and data.get("seed_hex"):
+            if not _init_same and getattr(self, "local_gen_enabled", True) and data.get("seed_hex"):
                 await self._send_drawing(True, self.size)
                 try:
                     _lg_t0 = time.time()
@@ -5872,7 +5946,13 @@ class PCMiner:
                 # R63: generate the grown maze locally from the
                 # seed the node sent, verify against the node-sent mazeroot,
                 # fall back to the node-sent maze on any mismatch/failure.
-                if getattr(self, "local_gen_enabled", True) and state.get("seed_hex"):
+                if _same and _old and len(_old) == int(state.get("size", self.size) or 0):
+                    # MINER-CACHE-1: same root as the maze already in
+                    # hand -- a resync must not regenerate a giant
+                    # maze. Keep the local maze; position/nonce above
+                    # are already adopted.
+                    _new_maze = _old
+                elif getattr(self, "local_gen_enabled", True) and state.get("seed_hex"):
                     await self._send_drawing(True, state.get("size", self.size))
                     try:
                         _lg_t0 = time.time()
