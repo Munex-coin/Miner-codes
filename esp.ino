@@ -3138,6 +3138,16 @@ static bool gPrivFromConfig = false;
 static int64_t  gBalance = -1;      // wallet balance in subunits (1 MCX = 1000000); -1 = unknown yet
 static uint32_t gLastBalanceMs = 0; // last balance poll
 static bool gLlmReady = false;
+#ifdef LED_BUILTIN
+#define MCX_STEP_LED_PIN LED_BUILTIN
+#else
+#define MCX_STEP_LED_PIN 2
+#endif
+static bool gStepLedOn = false;
+static inline void stepLedToggle() {
+  gStepLedOn = !gStepLedOn;
+  digitalWrite(MCX_STEP_LED_PIN, gStepLedOn ? HIGH : LOW);
+}
 
 static WebSocketsClient webSocket;
 
@@ -4722,6 +4732,7 @@ static void handleMoveAck(JsonDocument& doc) {
   JsonObjectConst st = doc["state"].as<JsonObjectConst>();
 
   if (success) {
+    stepLedToggle();
     const bool caught = !st.isNull() && (st["caught"] | false);
     const bool goalMoved = !st.isNull() && (st["goal_moved"] | false);
     const bool goalCaught = caught && !st["newsize"].isNull();
@@ -4947,6 +4958,7 @@ static void handleWallSolved(JsonDocument& doc) {
     requestResync("pow rejected");
     return;
   }
+  stepLedToggle();
   bool caught = doc["caught"] | false;
   logf_("POW", "solved OK%s", caught ? " (ghost caught us)" : "");
   // The accepted reply already carries the authoritative post-solve
@@ -5968,6 +5980,8 @@ static const char* resetReasonName(esp_reset_reason_t r) {
 SET_LOOP_TASK_STACK_SIZE(MCX_LOOP_STACK_BYTES);
 
 void setup() {
+  pinMode(MCX_STEP_LED_PIN, OUTPUT);
+  digitalWrite(MCX_STEP_LED_PIN, LOW);
   Serial.begin(115200);
   delay(200);
   Serial.println();
