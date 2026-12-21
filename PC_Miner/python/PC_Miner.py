@@ -4256,13 +4256,19 @@ class PCMiner:
             if self.registered and self.ws:
                 await self.fetch_balance()
 
-    async def request_state_sync(self):
+    async def request_state_sync(self, force=False):
         if self.ws is None or not self.registered:
             return
-        if self._seal_sync_unsafe():
+        if force:
+            # OOB-SHRINK-1: node shrank/relocated us (tick ghost catch
+            # sends no notice); local sealed cells are from the OLD maze
+            # and must not block the only repair (state sync) forever.
+            self.sealed_cells = set()
+            self.local_walls = set()
+        elif self._seal_sync_unsafe():
             return
         now = time.time()
-        if now - self._last_sync_time < STATE_SYNC_COOLDOWN:
+        if not force and now - self._last_sync_time < STATE_SYNC_COOLDOWN:
             return
         self._last_sync_time = now
         try:
@@ -4270,10 +4276,13 @@ class PCMiner:
         except (websockets.exceptions.ConnectionClosed, OSError):
             pass
 
-    async def _request_state_sync_wait(self):
+    async def _request_state_sync_wait(self, force=False):
         if self.ws is None or not self.registered:
             return
-        if self._seal_sync_unsafe():
+        if force:
+            self.sealed_cells = set()
+            self.local_walls = set()
+        elif self._seal_sync_unsafe():
             # SEAL-SYNC-LOG-1: a skipped sync used to be silent, which hid
             # the nonce wedge (desync + sealed cell -> sync skipped forever).
             # Log it; the nonce itself is now repaired by NONCE-DESYNC-1.
@@ -5353,6 +5362,17 @@ class PCMiner:
                         self.movenonce = safe_int(st["movenonce"], self.movenonce)
                     else:
                         self.movenonce = self.sent_nonce
+                    if st.get("size") is not None and safe_int(st["size"], self.size) != self.size and not st.get("caught"):
+                        # OOB-SHRINK-1: tick ghost shrink relocated us
+                        # silently; adopt node truth before next move.
+                        log(f"Maze size changed {self.size}->{st['size']} (ghost shrink) — resyncing", "warning", "pog0")
+                        if st.get("position"):
+                            self.current = tuple(st["position"])
+                        try:
+                            await self._request_state_sync_wait(force=True)
+                        except (websockets.exceptions.ConnectionClosed, OSError):
+                            pass
+                        continue
                     self.current = next_pos
                     self._pos_history.append(self.current)
                     caught = False
@@ -5487,7 +5507,18 @@ class PCMiner:
                     elif "out of bounds" in msg_lower:
                         log(f"Out of bounds at {next_pos} — resyncing", "warning", "pog0")
                         self._note_move_rejected()
-                        await self.request_state_sync()
+                        _oob = ack.get("state", {}) or {}
+                        if _oob.get("position"):
+                            self.current = tuple(_oob["position"])
+                        if _oob.get("movenonce") is not None:
+                            self.movenonce = safe_int(_oob["movenonce"], self.movenonce)
+                        if _oob.get("growthcount") is not None:
+                            self.growthcount = safe_int(_oob["growthcount"], self.growthcount)
+                        self._stuck_counter = 0
+                        try:
+                            await self._request_state_sync_wait(force=True)
+                        except (websockets.exceptions.ConnectionClosed, OSError):
+                            pass
                         computetime = time.time() - (self._last_move_time or time.time())
                         move_log(self.miner_id, self.accepted, self.attempts, self.current, self.movenonce, computetime, self.last_ping, self.balance, "reject", method or "?")
                     elif "nonce" in msg_lower:
