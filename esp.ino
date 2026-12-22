@@ -1,88 +1,15 @@
-// ======= esp.ino — self-drawing maze build =======
-// Self-drawing mazes (like PC/web miner): on maze_init / maze_state /
-// catch ack the miner sends miner_drawing, generates the maze locally
-// from the node-sent seed_hex (exact node generation port below),
-// verifies keccak root vs node maze_root, and mines on the local maze.
-// Mismatch/failure falls back to the node-sent maze (dense array or
-// sparse {"open":[...]} wire, both stream-parsed). MAX_MAZE_DIM=24.
-// ======= FIXED BUILD — esp_nolib_fixed.ino =======
-// Base: esp_nolib.ino sha256 8d28487052b3c2ed342d3f0cfa96c8a54f9b6c8277724674bf159ea58a6c28ae
-// Fixes (2026-11-26, miner-side only; maze algorithm, signing, move-auth
-// canonical JSON, memory challenge, PoW and block signing unchanged):
-//  1. Maze parse: any message carrying a "maze" array now uses a streaming
-//     parser (streamParseMaze) writing 1 byte per cell straight into a
-//     malloc'd buffer, and the generic JSON arena only ever sees the
-//     message with the maze array redacted to []. A dim-16 maze is ~25 KiB
-//     JSON / 4 KiB cells instead of a ~638 KiB arena. Oversize mazes
-//     (dim > MAX_MAZE_DIM) still redact so the size field reaches the
-//     oversize wait path.
-//  2. Node choice: MCX_NODE_HOST only (seed IP by default, manual
-//     IP/host in config). No automatic node discovery.
-//  3. NTP no longer gates registration: on WS connect the miner registers
-//     anyway; a wrong clock is rejected by the node (registration_failed).
-//  4. Maze-state timeout 10 s -> 120 s (node cold generation up to 120 s);
-//     no duplicate get_maze_state while one is outstanding.
-//  5. wall_hit no longer adopts movenonce (it carries the ATTEMPTED nonce).
-//  6. Ghost cell is read from maze_init/maze_state/maze_move_ack/wall_hit/
-//     wall_hit_solved and treated as blocked in BFS (isGhostCell).
-//  7. NOT FIXED: produce_block / 96 KiB cap — see note at MCX_MAX_JSON_BYTES.
-//  8. setup() logs esp_reset_reason() at every boot (brownout diagnosis).
-//  9. Sealed-in stall (harness run-1 root cause, verified by reconstructing
-//     the dim-11 maze from the node seed): the node sealed cell (5,3,4) —
-//     the first step of the base maze's ONLY route from (5,3,3) to (1,4,7)
-//     — after checking the path on the mutate_maze_walls-mutated maze
-//     (nonce 109), not the base maze the miner plans on. The authoritative
-//     maze then had no path and no resync could fix it. Miner-side fix:
-//     track reported-sealed cells separately (gSealed), retry BFS ignoring
-//     sealed cells (the node validates moves against the base maze only —
-//     SEAL-1, as the PC miner does), retry ignoring the ghost cell, and
-//     back off: no-path resyncs are rate-limited, never clobber the
-//     backoff, and a genuinely pathless maze slow-polls instead of
-//     reconnect-spinning. The node-side fix (seal check must use the base
-//     maze) is NOT in this file — see report. Also: opened_walls no longer
-//     opens base walls in the local copy (the node never opens them).
-// ==================================================
-// No libraries to download: only the Arduino-ESP32 core itself (WiFi,
-// Preferences, LittleFS are bundled with the core). Crypto is in-file.
-// Works on Arduino-ESP32 3.3 and 4.0. Sketch folder: esp.ino only.
-// ======= Config for user — FILL THESE IN before flashing =======
-// WiFi: your network name and password. The ESP32 only does 2.4 GHz — a
-// 5 GHz network will NEVER connect. If your router merges both bands under
-// one name, use a 2.4 GHz-only network instead.
 #define WIFI_SSID              "YOUR WIFI SSID"
 #define WIFI_PASSWORD          "YOUR WIFI PASSWORD"
 
-// Node: the Munex node this miner connects to (host + port). Default is
-// Xaver's seed. If your node runs on your own PC, put its LAN IP here,
-// e.g. "192.168.1.10", port 8080.
 #define MCX_NODE_HOST          "62.83.173.198"
 #define MCX_NODE_PORT          8080
 
-// No automatic node discovery: the miner connects to MCX_NODE_HOST
-// above (seed node by default). To use another node, change
-// MCX_NODE_HOST / MCX_NODE_PORT to that node's IP/host and port.
-
-// Wallet: the wallet address is DERIVED from the private key — you do NOT
-// type an address here. Two options:
-//   1) Leave "" : the miner generates a fresh key once and keeps it in NVS
-//      (it survives reboots). The wallet address is printed at boot.
-//   2) Paste your existing 64-hex private key here to mine with that
-//      wallet instead (e.g. the key from your node, miner or website
-//      wallet). NEVER share this key — whoever has it owns the wallet.
 #define MCX_PRIVKEY_HEX        ""
 
-// Safety double-check ONLY — leave "" unless you know why you need it.
-// If set, it MUST equal the address derived from the key above (0x + 40
-// hex), or the miner refuses to boot. It does NOT choose your wallet.
 #define MCX_WALLET_OVERRIDE    ""
 
-// Miner name. Leave "" to use the derived ID (PC_ + 32 hex). If set, it
-// must start with the derived ID and may only add an "_suffix".
 #define MCX_MINER_ID_OVERRIDE  ""
-#define MCX_CHAIN_ID           6621  // TESTNET. 6620 is mainnet; the node
-                                        // verifies move signatures against
-                                        // its own chain id, so 6620 gets
-                                        // SIG FAIL on the testnet.
+#define MCX_CHAIN_ID           6621
 
 #define WDT_TIMEOUT_S                 30
 #define WIFI_CONNECT_TIMEOUT_MS       20000
@@ -91,13 +18,13 @@
 #define WS_RECONNECT_MAX_MS           60000
 #define WS_SILENCE_TIMEOUT_MS         120000
 #define REGISTER_TIMEOUT_MS           35000
-#define CHALLENGE_TIMEOUT_MS          55000  // node expires challenge at 60 s; separate from register timer
-#define CHALLENGE_SLICE_MS               45  // use most of each loop slice during the memory challenge
-#define NTP_REGISTER_WAIT_MS          90000  // wait for a valid clock before first register (node allows +/-120 s)
+#define CHALLENGE_TIMEOUT_MS          55000
+#define CHALLENGE_SLICE_MS               45
+#define NTP_REGISTER_WAIT_MS          90000
 #define MOVE_ACK_TIMEOUT_MS           12000
-#define MAZE_STATE_TIMEOUT_MS         120000  // node cold maze gen takes up to 120 s
-#define RESYNC_MIN_INTERVAL_MS          2000   // at most one get_maze_state per 2 s (hammer guard)
-#define NO_PATH_SLOW_POLL_MS            30000  // genuinely pathless maze: poll state every 30 s
+#define MAZE_STATE_TIMEOUT_MS         120000
+#define RESYNC_MIN_INTERVAL_MS          2000
+#define NO_PATH_SLOW_POLL_MS            30000
 #define POW_ACK_TIMEOUT_MS            12000
 #define POW_MAX_SOLVE_MS              45000
 #define MAZE_WAIT_TIMEOUT_MS          90000
@@ -111,9 +38,7 @@
 #define MOVE_PACING_MS                150
 #define MAX_MAZE_DIM                  24
 #define NO_PATH_RESYNC_LIMIT          3
-// local patch (tuning): upstream 0.20 / 0.05. An "explore" step replaces the shortest-path (BFS) step
-// by the learner's favourite open direction, so at 0.20 about 1 move in 10 left the shortest route
-// (measured: 62 of 607 moves) and gave the ghost time to catch up. Lowered to keep to the route.
+
 #define AI_EPS_START                  0.03f
 #define AI_EPS_MIN                    0.01f
 #define AI_EPS_DECAY                  0.999f
@@ -131,10 +56,7 @@ static_assert(AI_EPS_MIN <= AI_EPS_START, "AI_EPS_MIN must not exceed AI_EPS_STA
 #define AI_MODEL_FS_PATH              "/mcx_model.bin"
 #define AI_TOKENIZER_FS_PATH          "/mcx_tok.bin"
 #define AI_LLM_PROMPT                 "Munex maze. Choose one direction east west north south up down. Next move:"
-// ======= End user config =======
 
-// Forward declarations needed by Arduino's automatic prototype generation
-// after consolidating helper headers into this single sketch file.
 #include <stdint.h>
 #include <stddef.h>
 struct Mj;
@@ -148,19 +70,17 @@ struct Cfg;
 struct QT;
 struct Model;
 struct Scratch;
-struct McxConsensusRng;   // local patch: arduino-cli prototypes need these declared up here
-struct McxGenCtx;         // (upstream commit 9845938 forgot them)
-struct Utf8Stream;          // local patch: the Arduino prototype generator needs it before its definition
+struct McxConsensusRng;
+struct McxGenCtx;
+struct Utf8Stream;
 struct BpeTokenizer;
-typedef uint32_t McxFe[8];   // secp256k1 limb array (crypto section below)
+typedef uint32_t McxFe[8];
 struct McxPoint;
 struct McxSha256Ctx;
 struct uECC_Curve_t { int unused; };
 typedef const struct uECC_Curve_t* uECC_Curve;
 typedef int (*uECC_RNG_Function)(uint8_t* dest, unsigned size);
-// Forward declarations for the in-file shims (no third-party libraries).
-// WStype_t is a full definition here so the auto-generated prototype of
-// onWsEvent() — which takes a WStype_t — always sees it.
+
 enum WStype_t {
   WStype_ERROR = 0,
   WStype_DISCONNECTED = 1,
@@ -190,41 +110,21 @@ class WebSocketsClient;
 #include <stdlib.h>
 #include <Preferences.h>
 #include <WiFi.h>
-// No third-party libraries: WebSockets, JSON and secp256k1 are implemented
-// in this file (see the shims below) on top of the ESP32 Arduino core and
-// ESP-IDF (WiFiClient). Nothing to download.
-// Application-side JSON cap (receive limit enforced by the in-file WS client).
-#define MCX_MAX_JSON_BYTES (96u * 1024u)
-// NOTE (produce_block cap, measured, deliberately NOT raised): the block's
-// maze_state carries only small per-maze facts (maze_id/minerid/seed/goal
-// coords — node.py _build_maze_state), never the maze grid, so block size
-// scales with tx count / attestation, not maze dim. Raising the cap is
-// unsafe: handleProduceBlock() mallocs len*6+32768 for its arena, so a
-// 96 KiB frame already needs ~618 KiB — past the ESP32 heap. Frames above
-// the cap are rejected and logged; signing bigger blocks would need a
-// streaming canonical hash, which is out of scope for this fix.
 
-// In-file WebSockets client frame cap (see the shim below). Frames above
-// MCX_MAX_JSON_BYTES are rejected by handleMessage anyway.
+#define MCX_MAX_JSON_BYTES (96u * 1024u)
+
 #define WEBSOCKETS_MAX_DATA_SIZE (256u * 1024u)
 #if defined(WEBSOCKETS_MAX_DATA_SIZE) && WEBSOCKETS_MAX_DATA_SIZE < (24u * 24u * 24u * 2u + 4096u)
 #warning "WebSockets receive limit may reject MAX_MAZE_DIM=24 frames; see RX-cap comment above."
 #endif
 #include <LittleFS.h>
 #include <time.h>
-// local patch (stack): the Arduino loop task only gets 8 KB. The registration frame is handled as
-// loop() -> WebSocketsClient -> handleMessage() (a 3.6 KB frame) -> maze root check -> keccak256
-// -> keccakf(), and the tick interrupt's own frame on top of that went through the stack canary:
-// "Stack canary watchpoint triggered (loopTask)" on every boot, i.e. a reboot loop. 12 KB gives
-// ~4 KB of headroom for 4 KB of heap; the HB line prints the real minimum (stk=).
+
 #define MCX_LOOP_STACK_BYTES (12u * 1024u)
 static_assert(MCX_LOOP_STACK_BYTES >= 12288u, "loopTask stack too small for the maze_init path");
-// No mbedtls includes: Arduino-ESP32 4.0 / Wokwi removed the legacy
-// mbedtls/* crypto headers. SHA-256/SHA-1/base64/secp256k1 are
-// implemented in-file below (see self-contained crypto section).
+
 #include <esp_heap_caps.h>
-// The task-watchdog API exists in both Arduino-ESP32 2.x and 3.x. Include its
-// header for both; only the configuration/reconfigure API is version-gated.
+
 #include <esp_task_wdt.h>
 #if __has_include(<esp_phy_init.h>)
 #include <esp_phy_init.h>
@@ -240,9 +140,7 @@ static_assert(MCX_LOOP_STACK_BYTES >= 12288u, "loopTask stack too small for the 
 #else
 #include <esp_system.h>
 #endif
-// Hardware SHA-256 (ESP32 classic parallel engine) for the memory
-// challenge inner hashes; see mcxHwSha256ChallengeInner below. Other
-// targets / cores without the header use the software path.
+
 #if defined(CONFIG_IDF_TARGET_ESP32) && __has_include(<sha/sha_parallel_engine.h>)
 #include <sha/sha_parallel_engine.h>
 #define MCX_HW_SHA256 1
@@ -250,20 +148,6 @@ static_assert(MCX_LOOP_STACK_BYTES >= 12288u, "loopTask stack too small for the 
 #define MCX_HW_SHA256 0
 #endif
 
-// ── Self-contained crypto (Wokwi / Arduino-ESP32 4.0 compatible) ───────────
-// Arduino-ESP32 4.0 (ESP-IDF 6.1, Mbed TLS 4.0) removed the legacy
-// mbedtls/* crypto headers and APIs this sketch used (sha256, sha1,
-// base64, ecp/ecdsa/bignum). Wokwi's Arduino builder tracks that core, so
-// the old file fails there with "mbedtls/sha256.h: No such file".
-// Everything needed is implemented here in-file instead: SHA-256, SHA-1,
-// base64, and secp256k1 ECDSA sign/verify/keygen behind the same uECC_*
-// API the rest of the sketch already calls. No third-party library, no
-// mbedtls, works on Arduino-ESP32 3.x and 4.x alike.
-// Semantics preserved: private key 32 bytes, public key 64 bytes (X||Y),
-// signature 64 bytes (r||s big-endian, low-s), uECC_sign/verify/make_key/
-// compute_public_key return 1/nonzero on success, 0 on failure.
-
-// SHA-256
 struct McxSha256Ctx {
   uint32_t h[8];
   uint64_t len;
@@ -303,12 +187,6 @@ static void mcxSha256Compress(uint32_t h[8], const uint32_t wIn[16]) {
   h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
 }
 
-// Faster compression for the challenge outer hash: fused message
-// schedule + rounds unrolled by 8 (state rotation via macro args, no
-// per-round state moves, reduced ch/mj). Bit-exact vs
-// mcxSha256Compress (host equivalence-tested); ~1.4x fewer emulated
-// instructions, which is what Wokwi wall time tracks. The generic
-// path above stays for all other hashing.
 #define MCX_CHAL_RND(i,a,b,c,d,e,f,g,hh,sched) do { \
   if (sched) { uint32_t x = w[(i)-15], y = w[(i)-2]; \
     w[i] = w[(i)-16] + (mcxRotr32(x,7) ^ mcxRotr32(x,18) ^ (x >> 3)) \
@@ -340,23 +218,6 @@ static void mcxSha256CompressFast8(uint32_t h[8], const uint32_t wIn[16]) {
 #undef MCX_CHAL_R8
 #undef MCX_CHAL_RND
 
-// Hardware inner hash for the memory challenge (ESP32 classic).
-// Why not esp_sha()/PSA/esp_sha_block per inner: esp_sha() is
-// psa_hash_compute, and the PSA/driver path costs ~800+ emulated
-// instructions per one-block hash (dispatch, queue checks, critical
-// sections, a __bswapsi2 call per text word) -- in Wokwi that eats
-// most of the win. Driving SHA_TEXT/START/LOAD/BUSY directly (the
-// same register sequence sha_ll uses) is ~100 instructions.
-// Exclusion: esp_sha_try_lock_engine() held for the whole challenge
-// (also enables the peripheral clock); other SHA-256 users then fall
-// back to software in the driver. esp_sha_lock_memory_block() around
-// each inner protects the SHA_TEXT block shared with the SHA-1/384/
-// 512 engines on the other core. The outer hash stays software: the
-// classic engine has no state write-back, so inner and outer cannot
-// both stream on the one SHA-256 engine (whoever locks second falls
-// back to software in the driver). Inners are 2/3 of compressions.
-// Every challenge probe-verifies HW vs software for counter 0 first;
-// any mismatch/timeout falls back to the exact software path.
 static bool gMcxChalHwLocked = false;
 static void mcxChalHwRelease() {
 #if MCX_HW_SHA256
@@ -378,8 +239,7 @@ static bool mcxHwShaWaitIdle() {
   }
   return true;
 }
-// out = SHA256(seed32 || counter64be) as 8 state words. Caller holds
-// the engine lock. Register words are plain big-endian word values.
+
 static bool mcxHwSha256ChallengeInner(const uint32_t seedWords[8],
                                       uint32_t counter, uint32_t out[8]) {
   esp_sha_lock_memory_block();
@@ -402,7 +262,7 @@ static bool mcxHwSha256ChallengeInner(const uint32_t seedWords[8],
   if (ok) {
     for (int i = 0; i < 8; i++) {
       uint32_t v = MCX_SHA_TEXT[i];
-      if (MCX_SHA_TEXT[i] != v) v = MCX_SHA_TEXT[i];  // DPORT read errata
+      if (MCX_SHA_TEXT[i] != v) v = MCX_SHA_TEXT[i];
       out[i] = v;
     }
   }
@@ -417,11 +277,7 @@ static void mcxSha256Block(McxSha256Ctx* c, const uint8_t* p) {
            ((uint32_t)p[i*4+2] << 8) | (uint32_t)p[i*4+3];
   mcxSha256Compress(c->h, w);
 }
-// Exact fast path for the memory challenge: inner = SHA256(seed32 ||
-// counter64be), a fixed 40-byte single block; two inners form one outer
-// block. Same bytes/commitment as the generic path, no padding/memcpy
-// overhead per hash (Wokwi's emulated CPU needs the headroom to finish
-// 8 MiB inside the node's 60 s challenge expiry).
+
 static void mcxSha256ChallengeInner(const uint32_t seedWords[8],
                                     uint32_t counter, uint32_t out[8]) {
   uint32_t w[16] = { seedWords[0], seedWords[1], seedWords[2], seedWords[3],
@@ -440,8 +296,7 @@ static void mcxSha256ChallengePair(McxSha256Ctx* outer,
   mcxSha256CompressFast8(outer->h, w);
   outer->len += 64;
 }
-// Probe + lock the HW engine for a challenge. True = HW inner path
-// verified against software for counter 0 and engine held locked.
+
 static bool mcxChalHwProbe(const uint32_t seedWords[8]) {
 #if MCX_HW_SHA256
   mcxChalHwRelease();
@@ -479,7 +334,7 @@ static void mcxSha256Update(McxSha256Ctx* c, const uint8_t* p, size_t n) {
 static void mcxSha256Final(McxSha256Ctx* c, uint8_t out[32]) {
   uint64_t bits = c->len * 8;
   uint8_t pad = 0x80;
-  // Feed padding without touching c->len bookkeeping for the length field.
+
   size_t savedBuflen = c->buflen;
   (void)savedBuflen;
   c->buf[c->buflen++] = pad;
@@ -500,7 +355,6 @@ static void mcxSha256Final(McxSha256Ctx* c, uint8_t out[32]) {
   c->buflen = 0;
 }
 
-// SHA-1 (one-shot, WebSocket accept key only)
 static bool mcxSha1(const uint8_t* data, size_t len, uint8_t out[20]) {
   if (!data && len) return false;
   uint32_t h[5] = {0x67452301u,0xEFCDAB89u,0x98BADCFEu,0x10325476u,0xC3D2E1F0u};
@@ -543,7 +397,6 @@ static bool mcxSha1(const uint8_t* data, size_t len, uint8_t out[20]) {
   return true;
 }
 
-// base64 (mbedtls-compatible call shape: 0 on success, *olen = length)
 static int mcxBase64Encode(unsigned char* dst, size_t dlen, size_t* olen,
                            const unsigned char* src, size_t slen) {
   static const char tbl[] =
@@ -596,7 +449,6 @@ static int mcxBase64Decode(unsigned char* dst, size_t dlen, size_t* olen,
   return 0;
 }
 
-// ── secp256k1 (uECC-compatible API; typedefs at top of file) ──────────────
 static const struct uECC_Curve_t kMcxSecp256k1Curve = { 0 };
 static inline uECC_Curve uECC_secp256k1(void) { return &kMcxSecp256k1Curve; }
 static uECC_RNG_Function gMcxUeccRngFn = NULL;
@@ -619,15 +471,13 @@ static bool mcxCryptoRandom(uint8_t* out, size_t len) {
   return true;
 }
 
-// 256-bit little-endian limbs (McxFe typedef is at the top of the file
-// for Arduino's automatic prototype generation).
 static const McxFe kMcxP  = {0xFFFFFC2Fu,0xFFFFFFFEu,0xFFFFFFFFu,0xFFFFFFFFu,
                               0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu};
-// p = 2^256 - 2^32 - 977 ; 2^256 mod p = 2^32 + 977
+
 static const McxFe kMcxCp = {0x000003D1u,0x00000001u,0,0,0,0,0,0};
 static const McxFe kMcxN  = {0xD0364141u,0xBFD25E8Cu,0xAF48A03Bu,0xBAAEDCE6u,
                               0xFFFFFFFEu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu};
-// 2^256 mod n = 2^256 - n
+
 static const McxFe kMcxCn = {0x2FC9BEBFu,0x402DA173u,0x50B75FC4u,0x45512319u,
                               0x00000001u,0,0,0};
 static const McxFe kMcxGx = {0x16F81798u,0x59F2815Bu,0x2DCE28D9u,0x029BFCDBU,
@@ -659,7 +509,7 @@ static void feToBytes(const McxFe a, uint8_t* b) {
     p[2]=(uint8_t)(a[i]>>8);  p[3]=(uint8_t)a[i];
   }
 }
-// r = a + b (mod m), a,b < m
+
 static void feAddMod(McxFe r, const McxFe a, const McxFe b, const McxFe m) {
   uint64_t carry = 0;
   McxFe t;
@@ -676,7 +526,7 @@ static void feAddMod(McxFe r, const McxFe a, const McxFe b, const McxFe m) {
   }
   feCopy(r, t);
 }
-// r = a - b (mod m), a,b < m
+
 static void feSubMod(McxFe r, const McxFe a, const McxFe b, const McxFe m) {
   uint64_t borrow = 0;
   McxFe t;
@@ -693,7 +543,7 @@ static void feSubMod(McxFe r, const McxFe a, const McxFe b, const McxFe m) {
   }
   feCopy(r, t);
 }
-// r = a * b (mod m) where 2^256 == c (mod m), c < 2^130. Fold reduction.
+
 static void feMulMod(McxFe r, const McxFe a, const McxFe b,
                      const McxFe m, const McxFe c) {
   uint32_t x[16];
@@ -712,7 +562,7 @@ static void feMulMod(McxFe r, const McxFe a, const McxFe b,
     if (hiZero) break;
     uint32_t y[16];
     memset(y, 0, sizeof(y));
-    // y = hi * c
+
     for (int i = 0; i < 8; i++) {
       uint64_t carry = 0;
       for (int j = 0; j < 8; j++) {
@@ -721,7 +571,7 @@ static void feMulMod(McxFe r, const McxFe a, const McxFe b,
       }
       y[i+8] = (uint32_t)carry;
     }
-    // y += lo
+
     uint64_t carry = 0;
     for (int i = 0; i < 8; i++) {
       uint64_t v = (uint64_t)y[i] + x[i] + carry;
@@ -735,7 +585,7 @@ static void feMulMod(McxFe r, const McxFe a, const McxFe b,
   }
   McxFe t;
   memcpy(t, x, sizeof(t));
-  if (feCmp(t, m) >= 0) feSubMod(t, t, m, m);  // t-m, already < 2m here
+  if (feCmp(t, m) >= 0) feSubMod(t, t, m, m);
   feCopy(r, t);
 }
 static void feMulP(McxFe r, const McxFe a, const McxFe b) { feMulMod(r, a, b, kMcxP, kMcxCp); }
@@ -743,11 +593,11 @@ static void feAddP(McxFe r, const McxFe a, const McxFe b) { feAddMod(r, a, b, kM
 static void feSubP(McxFe r, const McxFe a, const McxFe b) { feSubMod(r, a, b, kMcxP); }
 static void feMulN(McxFe r, const McxFe a, const McxFe b) { feMulMod(r, a, b, kMcxN, kMcxCn); }
 static void feAddN(McxFe r, const McxFe a, const McxFe b) { feAddMod(r, a, b, kMcxN); }
-// r = a^(m-2) mod m (Fermat), a != 0
+
 static void feInvMod(McxFe r, const McxFe a, const McxFe m, const McxFe c) {
   McxFe exp;
   feCopy(exp, m);
-  exp[0] -= 2;  // m is odd and > 2 for both p and n; no borrow past limb 0
+  exp[0] -= 2;
   McxFe result = {1,0,0,0,0,0,0,0};
   McxFe base;
   feCopy(base, a);
@@ -762,7 +612,7 @@ static void feCmov(McxFe r, const McxFe a, uint32_t cond) {
   for (int i = 0; i < 8; i++) r[i] = (r[i] & ~mask) | (a[i] & mask);
 }
 
-struct McxPoint { McxFe x, y, z; };  // Jacobian; z == 0 is infinity
+struct McxPoint { McxFe x, y, z; };
 static void pointInf(McxPoint* p) {
   memset(p->x, 0, sizeof(p->x));
   p->y[0] = 1; for (int i = 1; i < 8; i++) p->y[i] = 0;
@@ -773,18 +623,18 @@ static void pointDouble(McxPoint* r, const McxPoint* p) {
   McxFe y2, s, m, x3, y3, z3, t;
   feMulP(y2, p->y, p->y);
   feMulP(s, p->x, y2);
-  feAddP(s, s, s); feAddP(s, s, s);            // S = 4*x*y^2
+  feAddP(s, s, s); feAddP(s, s, s);
   feMulP(m, p->x, p->x);
-  feAddP(t, m, m); feAddP(m, t, m);            // M = 3*x^2
+  feAddP(t, m, m); feAddP(m, t, m);
   feMulP(x3, m, m);
-  feSubP(x3, x3, s); feSubP(x3, x3, s);        // x' = M^2 - 2S
+  feSubP(x3, x3, s); feSubP(x3, x3, s);
   feMulP(y3, y2, y2);
-  feAddP(y3, y3, y3); feAddP(y3, y3, y3); feAddP(y3, y3, y3);  // 8*y^4
+  feAddP(y3, y3, y3); feAddP(y3, y3, y3); feAddP(y3, y3, y3);
   feSubP(t, s, x3);
   feMulP(t, m, t);
-  feSubP(y3, t, y3);                           // y' = M*(S-x') - 8*y^4
+  feSubP(y3, t, y3);
   feMulP(z3, p->y, p->z);
-  feAddP(z3, z3, z3);                          // z' = 2*y*z
+  feAddP(z3, z3, z3);
   feCopy(r->x, x3); feCopy(r->y, y3); feCopy(r->z, z3);
 }
 static void pointAdd(McxPoint* r, const McxPoint* p, const McxPoint* q) {
@@ -804,27 +654,27 @@ static void pointAdd(McxPoint* r, const McxPoint* p, const McxPoint* q) {
   }
   feSubP(h, u2, u1);
   feSubP(rr, s2, s1);
-  feAddP(rr, rr, rr);                          // r = 2*(s2-s1)
+  feAddP(rr, rr, rr);
   feAddP(t, h, h);
-  feMulP(h2, t, t);                            // (2h)^2
-  feMulP(h3, h, h2);                           // h*(2h)^2
+  feMulP(h2, t, t);
+  feMulP(h3, h, h2);
   feMulP(x3, rr, rr);
   feSubP(x3, x3, h3);
   feMulP(t, u1, h2);
-  feSubP(x3, x3, t); feSubP(x3, x3, t);        // x3 = r^2 - h3 - 2*u1*h2
+  feSubP(x3, x3, t); feSubP(x3, x3, t);
   feMulP(t, u1, h2);
   feSubP(t, t, x3);
   feMulP(y3, rr, t);
   feMulP(t, s1, h3);
   feAddP(t, t, t);
-  feSubP(y3, y3, t);                           // y3 = r*(u1*h2-x3) - 2*s1*h3
+  feSubP(y3, y3, t);
   feAddP(t, p->z, q->z);
   feMulP(z3, t, t);
   feSubP(z3, z3, z1z1); feSubP(z3, z3, z2z2);
-  feMulP(z3, z3, h);                           // z3 = ((z1+z2)^2-z1^2-z2^2)*h
+  feMulP(z3, z3, h);
   feCopy(r->x, x3); feCopy(r->y, y3); feCopy(r->z, z3);
 }
-// r = k * (ax, ay), k in [0, n). Double-and-add-always.
+
 static void pointMul(McxPoint* r, const McxFe k, const McxFe ax, const McxFe ay) {
   McxPoint acc, base, tmp;
   pointInf(&acc);
@@ -873,7 +723,7 @@ static void hashToScalar(McxFe z, const uint8_t* hash, unsigned hash_size) {
 }
 
 static int uECC_sign(const uint8_t* private_key, const uint8_t* message_hash,
-                     unsigned hash_size, uint8_t* signature, uECC_Curve /*curve*/) {
+                     unsigned hash_size, uint8_t* signature, uECC_Curve  ) {
   if (!private_key || !message_hash || !signature || hash_size == 0) return 0;
   McxFe d, z;
   feFromBytes(d, private_key);
@@ -895,7 +745,7 @@ static int uECC_sign(const uint8_t* private_key, const uint8_t* message_hash,
     feInvMod(kinv, k, kMcxN, kMcxCn);
     feMulN(s, kinv, t);
     if (feIsZero(s)) continue;
-    // low-s (canonical form the PC miner / node signer produces)
+
     McxFe halfN;
     feCopy(halfN, kMcxN);
     for (int i = 0; i < 8; i++) {
@@ -911,7 +761,7 @@ static int uECC_sign(const uint8_t* private_key, const uint8_t* message_hash,
 }
 static int uECC_verify(const uint8_t* public_key, const uint8_t* message_hash,
                        unsigned hash_size, const uint8_t* signature,
-                       uECC_Curve /*curve*/) {
+                       uECC_Curve  ) {
   if (!public_key || !message_hash || !signature || hash_size == 0) return 0;
   McxFe qx, qy, r, s, z;
   feFromBytes(qx, public_key);
@@ -920,7 +770,7 @@ static int uECC_verify(const uint8_t* public_key, const uint8_t* message_hash,
   feFromBytes(s, signature + 32);
   if (feCmp(qx, kMcxP) >= 0 || feCmp(qy, kMcxP) >= 0) return 0;
   if (!scalarValid(r) || !scalarValid(s)) return 0;
-  // Q on curve: y^2 == x^3 + 7 (mod p)
+
   McxFe lhs, rhs, t;
   feMulP(lhs, qy, qy);
   feMulP(rhs, qx, qx); feMulP(rhs, rhs, qx);
@@ -942,7 +792,7 @@ static int uECC_verify(const uint8_t* public_key, const uint8_t* message_hash,
   return feCmp(ax, r) == 0 ? 1 : 0;
 }
 static int uECC_make_key(uint8_t* public_key, uint8_t* private_key,
-                         uECC_Curve /*curve*/) {
+                         uECC_Curve  ) {
   if (!public_key || !private_key) return 0;
   McxFe d;
   if (!randomScalar(d)) return 0;
@@ -950,7 +800,7 @@ static int uECC_make_key(uint8_t* public_key, uint8_t* private_key,
   return uECC_compute_public_key(private_key, public_key, NULL);
 }
 static int uECC_compute_public_key(const uint8_t* private_key, uint8_t* public_key,
-                                   uECC_Curve /*curve*/) {
+                                   uECC_Curve  ) {
   if (!private_key || !public_key) return 0;
   McxFe d;
   feFromBytes(d, private_key);
@@ -964,30 +814,10 @@ static int uECC_compute_public_key(const uint8_t* private_key, uint8_t* public_k
   return 1;
 }
 
-// ── WebSockets client shim (WiFiClient; RFC 6455) ───────────────────────────
-// Drop-in replacement for the Links2004 WebSocketsClient API this sketch
-// uses, backed by WiFiClient. No third-party library needed.
-//   begin(host, port, url) / onEvent(cb) / setReconnectInterval(ms) / loop()
-//   sendTXT(data, len) / disconnect()
-// Semantics kept from the library: begin() is called exactly once (by
-// wsEnsureBegun); disconnect() drops the socket and the client redials by
-// itself after the reconnect interval — begin() is never called again.
-// Client frames are masked (RFC 6455; the node rejects unmasked frames).
-// Server frames are unmasked; 16-bit and 64-bit lengths, fragmented
-// messages (continuation frames) and ping->pong are handled. The receive
-// buffer grows up to WS_MAX_MSG_BYTES (512 KiB); a larger frame is a
-// protocol error and drops the connection (the app reconnects).
-
 #define WS_MAX_MSG_BYTES (512u * 1024u)
 #define WS_CONNECT_TIMEOUT_MS 5000
 #define WS_HANDSHAKE_TIMEOUT_MS 5000
 
-// WDT fix (2026-12-21 TASK_WDT at 133s, CPU0 wifi / CPU1 IDLE1 = loopTask
-// blocked, not spinning): loop() fed the watchdog only at its top, so any
-// single blocking call >30s (socket write to a slow node, produce_block
-// parse/emit/send, WiFi/DNS calls) rebooted the board. Feed inside every
-// long/blocking path below and bound the ones that can wait on the peer.
-// Safe before mcxWdtInit(): reset on an unsubscribed task just errors.
 static inline void mcxWdtFeed() { esp_task_wdt_reset(); }
 static char mcxLowerCh(char c) { return (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c; }
 
@@ -1015,7 +845,6 @@ class WebSocketsClient {
     _url[0] = 0;
   }
 
-  // local patch (diagnostics): receive-pump state for the heartbeat line.
   int dbgRxState() const { return (int)_rxState; }
   unsigned dbgFragLen() const { return (unsigned)_fragLen; }
   unsigned dbgFragGot() const { return (unsigned)_fragGot; }
@@ -1032,7 +861,7 @@ class WebSocketsClient {
       _url[sizeof(_url) - 1] = 0;
     }
     _begun = true;
-    _nextConnectMs = millis();  // dial on the next loop()
+    _nextConnectMs = millis();
   }
 
   void onEvent(WsEventCb cb) { _cb = cb; }
@@ -1049,9 +878,7 @@ class WebSocketsClient {
       _onDrop();
       return;
     }
-    // Bound total RX work per loop() call: _pumpRx already caps itself at
-    // ~250 ms, but re-calling it while data keeps arriving defeated that cap
-    // and could starve loop()'s watchdog feed under a frame flood.
+
     const uint32_t pumpStartMs = millis();
     while (_client.available() > 0) {
       if ((uint32_t)(millis() - pumpStartMs) > 250u) break;
@@ -1067,9 +894,6 @@ class WebSocketsClient {
     return _sendFrame(0x81, data, len);
   }
 
-  // local patch (block signing): send ONE text frame whose payload is produced in pieces. beginTextFrame()
-  // writes the header for `len` payload bytes, writeFrameData() masks and writes each piece, and txLeft()
-  // must be 0 at the end. If a write fails the connection is dropped (the frame cannot be resumed).
   bool beginTextFrame(size_t len) { return _beginFrame(0x81, len); }
   bool writeFrameData(const uint8_t* data, size_t n) {
     if (_writeMasked(data, n)) return true;
@@ -1087,7 +911,7 @@ class WebSocketsClient {
     _rxGot = 0;
     _msgLen = 0;
     _msgOpcode = 0;
-    _nextConnectMs = millis() + _reconnectMs;  // redial after the interval
+    _nextConnectMs = millis() + _reconnectMs;
     if (was && _cb) _cb(WStype_DISCONNECTED, NULL, 0);
   }
 
@@ -1104,20 +928,19 @@ class WebSocketsClient {
   uint16_t _port;
   WiFiClient _client;
 
-  // receive state machine
   RxState _rxState;
-  size_t _rxNeed;        // bytes still needed for the current header part
-  size_t _rxGot;         // bytes already read for the current header part
-  uint8_t _rxHdr[10];    // 2 header bytes + up to 8 extended-length bytes
+  size_t _rxNeed;
+  size_t _rxGot;
+  uint8_t _rxHdr[10];
   bool _fin;
-  uint8_t _opcode;       // opcode of the frame being read
-  uint64_t _fragLen;     // payload length of the frame being read
-  uint64_t _fragGot;     // payload bytes read for the frame being read
-  uint8_t _ctlBuf[128];  // control-frame payload (ping/pong/close, <=125)
+  uint8_t _opcode;
+  uint64_t _fragLen;
+  uint64_t _fragGot;
+  uint8_t _ctlBuf[128];
   size_t _ctlLen;
 
-  uint8_t _msgOpcode;    // opcode of the message being reassembled
-  uint8_t* _msg;         // growing message buffer (data frames)
+  uint8_t _msgOpcode;
+  uint8_t* _msg;
   size_t _msgLen;
   size_t _msgCap;
 
@@ -1136,8 +959,7 @@ class WebSocketsClient {
   void _tryConnect() {
     mcxWdtFeed();
     if (!_client.connect(_host, _port, WS_CONNECT_TIMEOUT_MS)) {
-      // Silent retry at the interval: no event, so a down node does not
-      // spam the log every 3 s (the watchdog owns stall reporting).
+
       _nextConnectMs = millis() + _reconnectMs;
       return;
     }
@@ -1170,7 +992,6 @@ class WebSocketsClient {
     }
     keyB64[keyLen] = 0;
 
-    // Expected Sec-WebSocket-Accept: base64(sha1(key + GUID)).
     char acceptSrc[64];
     snprintf(acceptSrc, sizeof(acceptSrc), "%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11", keyB64);
     uint8_t sha1out[20];
@@ -1232,8 +1053,8 @@ class WebSocketsClient {
     return true;
   }
 
-  size_t _txLeft = 0;      // payload bytes still owed for the frame being written
-  size_t _txOff = 0;       // payload bytes already written (mask position)
+  size_t _txLeft = 0;
+  size_t _txOff = 0;
   uint8_t _txMask[4] = {0, 0, 0, 0};
 
   bool _sendFrame(uint8_t op, const uint8_t* data, size_t len) {
@@ -1270,13 +1091,11 @@ class WebSocketsClient {
 
   bool _writeMasked(const uint8_t* data, size_t len) {
     if (len > _txLeft) return false;
-    uint8_t chunk[512];      // 512 (was 1024): this also runs deep inside the block-signing stack
+    uint8_t chunk[512];
     size_t off = 0;
     const uint32_t writeStartMs = millis();
     while (off < len) {
-      // A slow/stalled peer makes WiFiClient::write select-wait up to ~10 s
-      // per chunk; streamed block_signed has many chunks. Feed per chunk and
-      // give up after 10 s total instead of blocking loopTask into TASK_WDT.
+
       mcxWdtFeed();
       if ((uint32_t)(millis() - writeStartMs) > 10000u) return false;
       size_t n = len - off;
@@ -1291,10 +1110,9 @@ class WebSocketsClient {
   }
 
   bool _msgEnsure(size_t need) {
-    if (need + 1 > WS_MAX_MSG_BYTES) return false;  // +1 for the NUL
+    if (need + 1 > WS_MAX_MSG_BYTES) return false;
     if (need + 1 <= _msgCap) return true;
-    // local patch: exact size in 4 KB steps. It used to double from 4096, so a 33 KB frame took a
-    // 64 KB buffer that was never given back (and the chain of reallocs fragmented the heap).
+
     size_t nc = (need + 1 + 4095u) & ~(size_t)4095u;
     if (nc > WS_MAX_MSG_BYTES) nc = WS_MAX_MSG_BYTES;
     uint8_t* nb = (uint8_t*)realloc(_msg, nc);
@@ -1304,33 +1122,31 @@ class WebSocketsClient {
     return true;
   }
 
-  // Called when one frame's payload is complete. Returns false when the
-  // connection must drop (close frame, protocol error).
   bool _onFrame() {
-    if (_opcode == 0x9) {  // ping -> pong with the same payload
+    if (_opcode == 0x9) {
       _sendFrame(0x8A, _ctlBuf, _ctlLen);
       if (_cb) _cb(WStype_PING, _ctlBuf, _ctlLen);
       return true;
     }
-    if (_opcode == 0xA) {  // pong
+    if (_opcode == 0xA) {
       if (_cb) _cb(WStype_PONG, _ctlBuf, _ctlLen);
       return true;
     }
-    if (_opcode == 0x8) {  // close -> reply close, then drop
+    if (_opcode == 0x8) {
       _sendFrame(0x88, NULL, 0);
       return false;
     }
     if (_opcode == 0x1 || _opcode == 0x2) {
       if (!_fin) {
-        _msgOpcode = _opcode;  // more fragments coming
+        _msgOpcode = _opcode;
         return true;
       }
-      _msg[_msgLen] = 0;  // NUL-terminate for convenience (payload itself is len-delimited)
+      _msg[_msgLen] = 0;
       if (_cb) _cb(_opcode == 0x1 ? WStype_TEXT : WStype_BIN, _msg, _msgLen);
       _msgLen = 0;
       return true;
     }
-    if (_opcode == 0x0) {  // continuation
+    if (_opcode == 0x0) {
       if (!_fin) return true;
       _msg[_msgLen] = 0;
       if (_cb) _cb(_msgOpcode == 0x1 ? WStype_TEXT : WStype_BIN, _msg, _msgLen);
@@ -1338,12 +1154,11 @@ class WebSocketsClient {
       _msgOpcode = 0;
       return true;
     }
-    return false;  // reserved opcode
+    return false;
   }
 
   bool _pumpRx() {
-    // local patch: never keep the main loop for more than ~250 ms in one call. loop() feeds the
-    // task watchdog; a task-WDT reset was seen with the main task inside this function.
+
     const uint32_t pumpStartMs = millis();
     while (_client.available() > 0) {
       if ((uint32_t)(millis() - pumpStartMs) > 250u) return true;
@@ -1356,15 +1171,15 @@ class WebSocketsClient {
         if (_rxGot < 2) return true;
         _fin = (_rxHdr[0] & 0x80) != 0;
         _opcode = _rxHdr[0] & 0x0F;
-        if (_rxHdr[1] & 0x80) return false;  // server must not mask
-        if (_opcode >= 0x3 && _opcode <= 0x7) return false;  // reserved opcode
-        if ((_opcode == 0x1 || _opcode == 0x2) && _msgOpcode != 0) return false;  // new data frame mid-fragment
-        if (_opcode == 0x0 && _msgOpcode == 0) return false;  // continuation with no message in progress
+        if (_rxHdr[1] & 0x80) return false;
+        if (_opcode >= 0x3 && _opcode <= 0x7) return false;
+        if ((_opcode == 0x1 || _opcode == 0x2) && _msgOpcode != 0) return false;
+        if (_opcode == 0x0 && _msgOpcode == 0) return false;
         uint8_t l7 = _rxHdr[1] & 0x7F;
         bool ctl = (_opcode == 0x8 || _opcode == 0x9 || _opcode == 0xA);
-        if (ctl && (!_fin || l7 > 125)) return false;  // control frames: unfragmented, <=125
+        if (ctl && (!_fin || l7 > 125)) return false;
         if (ctl) _ctlLen = 0;
-        else if (_opcode != 0x0) _msgLen = 0;  // new data message (continuation keeps appending)
+        else if (_opcode != 0x0) _msgLen = 0;
         if (l7 < 126) {
           _fragLen = l7;
           _rxState = RX_PAYLOAD;
@@ -1387,30 +1202,26 @@ class WebSocketsClient {
         if (_rxGot < _rxNeed) return true;
         uint64_t v = 0;
         for (size_t i = 0; i < _rxNeed; i++) v = (v << 8) | _rxHdr[2 + i];
-        if (_rxNeed == 2 && v < 126) return false;  // non-minimal length
+        if (_rxNeed == 2 && v < 126) return false;
         if (_rxNeed == 8 && v < 65536) return false;
-        if (v > WS_MAX_MSG_BYTES) return false;  // frame too big
+        if (v > WS_MAX_MSG_BYTES) return false;
         _fragLen = v;
         _rxState = RX_PAYLOAD;
         _fragGot = 0;
-        // local patch (diagnostics): note every large DATA frame at transport level, so a
-        // produce_block that never reaches handleMessage can still be seen here.
+
         if (v >= 12288 && (_opcode == 0x1 || _opcode == 0x2 || _opcode == 0x0))
           Serial.printf("[%8lu][MCX-WSX] data frame len=%u fin=%d heap=%u largest=%u\r\n",
                         (unsigned long)millis(), (unsigned)v, (int)_fin,
                         (unsigned)ESP.getFreeHeap(),
                         (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
-      } else {  // RX_PAYLOAD
+      } else {
         bool ctl = (_opcode == 0x8 || _opcode == 0x9 || _opcode == 0xA);
         size_t want = (size_t)(_fragLen - _fragGot);
         size_t avail = (size_t)_client.available();
         size_t take = want < avail ? want : avail;
         if (want == 0) {
-          // local patch: zero-length frame (an empty ping/pong/close or an empty text frame).
-          // There is nothing to read, and read(buf, 0) returns 0, which the branches below take
-          // for "no data yet" and return without ever reaching the completion check: the receive
-          // side then stays stuck in RX_PAYLOAD forever and no later frame is read.
-          if (!ctl && !_msgEnsure(_msgLen)) return false;  // _onFrame() writes the NUL terminator
+
+          if (!ctl && !_msgEnsure(_msgLen)) return false;
         } else if (ctl) {
           if (_ctlLen + take > sizeof(_ctlBuf)) return false;
           int rd = _client.read(_ctlBuf + _ctlLen, take);
@@ -1424,7 +1235,7 @@ class WebSocketsClient {
                           (unsigned)ESP.getFreeHeap(),
                           (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
             return false;
-          }   // local patch: the whole rest of this frame in ONE exact-size step (was: grow with every chunk)
+          }
           int rd = _client.read(_msg + _msgLen, take);
           if (rd <= 0) return true;
           _msgLen += (size_t)rd;
@@ -1441,10 +1252,8 @@ class WebSocketsClient {
   }
 };
 
-// MiniJSON structures are required by the block-signing parser even when the optional
-// local-language model is disabled. Keep these definitions unconditional.
 enum MjType : uint8_t { MJ_NULL = 0, MJ_BOOL = 1, MJ_NUM = 2, MJ_STR = 3, MJ_ARR = 4, MJ_OBJ = 5,
-                        MJ_RAW = 6 /* lazily parsed container: span kept in num.s/num.len */ };
+                        MJ_RAW = 6   };
 
 struct Mj;
 struct MjKV { const char* k; uint32_t kl; Mj* v; };
@@ -1453,79 +1262,71 @@ struct Mj {
   uint8_t t;
   union {
     bool b;
-    struct { const char* s; uint32_t len; } num;   // slice of input
-    struct { char* s; uint32_t len; } str;         // decoded, arena-owned
+    struct { const char* s; uint32_t len; } num;
+    struct { char* s; uint32_t len; } str;
     struct { Mj** it; uint32_t n; } arr;
     struct { MjKV* kv; uint32_t n; } obj;
   };
 };
 
-// local patch (NoMemory fix): an Arena may grow in separate chunks instead of one contiguous block.
 #define MCX_ARENA_HEAP_RESERVE (40u * 1024u)
 struct ArenaChunk { ArenaChunk* next; uint32_t pad; };
 #define MCX_ARENA_HDR   ((sizeof(ArenaChunk) + 7u) & ~(size_t)7u)
 #define MCX_ARENA_CHUNK 4096u
 struct Arena {
-  uint8_t* base; size_t cap; size_t used;       // current block (the only block unless grow)
-  bool full = false;                            // an allocation did not fit
-  bool grow = false;                            // chunked mode (JsonDocument)
+  uint8_t* base; size_t cap; size_t used;
+  bool full = false;
+  bool grow = false;
   ArenaChunk* chunks = NULL; size_t total = 0; size_t budget = 0;
-  size_t reserve = MCX_ARENA_HEAP_RESERVE;      // heap that must stay free after a new chunk
+  size_t reserve = MCX_ARENA_HEAP_RESERVE;
 };
 
 struct MjParser {
   const char* p, * end;
   Arena* a;
   bool fail;
-  bool zc = false;   // local patch: strings without escapes point into the input instead of being copied
-  uint32_t lazyMin = 0, lazyMax = 0;   // local patch: at depth>=2 a container spanning [lazyMin,lazyMax) bytes is kept as raw text
+  bool zc = false;
+  uint32_t lazyMin = 0, lazyMax = 0;
 };
 
-struct OutBuf { char* p; size_t cap; size_t len; bool fail; void (*sink)(void*, const char*, size_t) = NULL; void* sinkCtx = NULL; };   // local patch: sink = flush full buffer to a consumer (streaming hash)
-
+struct OutBuf { char* p; size_t cap; size_t len; bool fail; void (*sink)(void*, const char*, size_t) = NULL; void* sinkCtx = NULL; };
 
 #if AI_USE_LLM
 #define MCX_HAVE_LLM 1
 #if AI_LLM_INT8
 #define LLM_INT8_ACT 1
 #endif
-// --- Embedded project-local header: llm.h ---
+
 #ifndef LLM_H
 #define LLM_H
 #include <stdint.h>
 #include <math.h>
 #include <string.h>
 
-#define LLM_MAGIC 0x00454C50u        /* "PLE\0" */
+#define LLM_MAGIC 0x00454C50u
 #define LLM_FORMAT_VERSION 1u
-#define LLM_FLAG_TIED_HEAD 1u        /* head is the token embedding */
+#define LLM_FLAG_TIED_HEAD 1u
 #define LLM_FLAGS_KNOWN LLM_FLAG_TIED_HEAD
-#define LLM_HEADER_BYTES 56u         /* version 1 */
-#define LLM_HEADER_MAX 4096u         /* sanity bound on a future header */
-#define LLM_MAX_LAYERS 32            /* fixed per-layer arrays below */
+#define LLM_HEADER_BYTES 56u
+#define LLM_HEADER_MAX 4096u
+#define LLM_MAX_LAYERS 32
 #define RMS_EPS 1e-6f
 #define LLM_Q8_MAX_INPUT 4096
-
 
 typedef struct Cfg {
   int vocab, dim, n_layers, n_heads, ffn, ple_dim, seq_len, group;
   float rope_theta;
 } Cfg;
 
-// A group-wise int4 tensor viewed in place: ragged packed nibbles (row-aligned
-// to a byte) + fp16 group scales. Per-tensor group. No padding.
 typedef struct QT {
-  const uint8_t  *codes;   // rows*row_bytes, nibble = value+8, row_bytes=ceil(cols/2)
-  const uint8_t *scales;   // rows*n_groups fp16, byte-addressed (asset is tightly packed)
+  const uint8_t  *codes;
+  const uint8_t *scales;
   int rows, cols, group, n_groups, row_bytes;
-  /* Optional int8 staging: nibbles unpacked and group scales converted once, so
-   * each matvec skips both. Numerics are unchanged - same codes, same scales,
-   * same group sums. NULL selects the int4 path. */
-  const int8_t *w8;        // rows*cols, values -7..7
-  const float  *scale8;    // rows*n_groups, half2float'd once
+
+  const int8_t *w8;
+  const float  *scale8;
 } QT;
 
-// IEEE half -> float.
 static inline float half2float(uint16_t h) {
   uint32_t sign = (uint32_t)(h & 0x8000) << 16;
   uint32_t exp = (h >> 10) & 0x1F, man = h & 0x3FF, f;
@@ -1546,32 +1347,27 @@ static inline float half2float(uint16_t h) {
 
 typedef struct Model {
   Cfg c;
-  QT tok_emb;             // [V, D]  input embedding
-  QT out_head;            // [Vout, D]; first Vout rows of tok_emb when tied
-  int out_vocab;          // logits produced per step
-  QT ple_model_proj;      // [L*P, D]
-  const float *ple_proj_norm; // [P]
-  QT ple_table;           // [V, L*P]
-  const float *attn_norm[LLM_MAX_LAYERS]; // [D]
-  QT qkv[LLM_MAX_LAYERS];             // [3D, D]
-  QT attn_proj[LLM_MAX_LAYERS];       // [D, D]
-  const float *ffn_norm[LLM_MAX_LAYERS];  // [D]
+  QT tok_emb;
+  QT out_head;
+  int out_vocab;
+  QT ple_model_proj;
+  const float *ple_proj_norm;
+  QT ple_table;
+  const float *attn_norm[LLM_MAX_LAYERS];
+  QT qkv[LLM_MAX_LAYERS];
+  QT attn_proj[LLM_MAX_LAYERS];
+  const float *ffn_norm[LLM_MAX_LAYERS];
   QT gate[LLM_MAX_LAYERS], up[LLM_MAX_LAYERS], down[LLM_MAX_LAYERS];
-  QT ple_gate[LLM_MAX_LAYERS];        // [P, D]
-  QT ple_proj[LLM_MAX_LAYERS];        // [D, P]
-  const float *ple_norm[LLM_MAX_LAYERS];  // [D]
-  const float *out_norm;      // [D]
-  size_t image_bytes;     // bytes consumed by the image, which is smaller than
-                          // the flash partition holding it
+  QT ple_gate[LLM_MAX_LAYERS];
+  QT ple_proj[LLM_MAX_LAYERS];
+  const float *ple_norm[LLM_MAX_LAYERS];
+  const float *out_norm;
+  size_t image_bytes;
 
-  // Optional platform overrides; NULL uses MATVEC. Separate hooks because a
-  // tied 32,768-row head and a 66-row FFN matrix have different cost profiles.
   void (*head_matvec)(const QT *, const float *, float *);
   void (*layer_matvec)(const QT *, const float *, float *);
 } Model;
 
-// Size-checked little-endian readers. Model files can be truncated or corrupt;
-// never trust a tensor's dimensions or group size before checking the image end.
 static uint32_t llm_rd_u32(const uint8_t *p) {
   return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
          ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -1616,10 +1412,6 @@ static const uint8_t *bind_f(const uint8_t *p, const uint8_t *end,
   return p + bytes;
 }
 
-
-// The packed model format adds no alignment padding before FP16 scale arrays.
-// Read scale words via memcpy so odd-offset assets remain defined on Xtensa and
-// other targets that do not permit unaligned uint16_t loads.
 static inline uint16_t qt_scale_bits(const QT *t, size_t index) {
   uint16_t h = 0;
   memcpy(&h, t->scales + index * sizeof(h), sizeof(h));
@@ -1629,7 +1421,6 @@ static inline float qt_scale_value(const QT *t, size_t index) {
   return half2float(qt_scale_bits(t, index));
 }
 
-// Dequantize row r of a quant tensor into out[cols].
 static inline void deq_row(const QT *t, int r, float *out) {
   const uint8_t *row = t->codes + (size_t)r * t->row_bytes;
   for (int gi = 0; gi < t->n_groups; gi++) {
@@ -1655,9 +1446,6 @@ static inline void deq_row(const QT *t, int r, float *out) {
   }
 }
 
-// y[row_begin:row_end] = W * x for a quant tensor W. Keeping the row range
-// explicit lets platforms parallelize the large output head without changing
-// any individual dot product.
 static inline void matvec_q_range(const QT *t, const float *x, float *y,
                                   int row_begin, int row_end) {
   for (int r = row_begin; r < row_end; r++) {
@@ -1690,16 +1478,10 @@ static inline void matvec_q_range(const QT *t, const float *x, float *y,
   }
 }
 
-// y[rows] = W * x[cols], W a quant tensor [rows, cols].
 static inline void matvec_q(const QT *t, const float *x, float *y) {
   matvec_q_range(t, x, y, 0, t->rows);
 }
 
-// ---- int8-activation path ---------------------------------------------------
-// Quantize x to int8 once per call, then per output row do int8*int8 -> int32
-// group dot products, scaled by (x_scale * group_scale). The only approximation
-// against matvec_q is the int8 activations. Split into quantize + ranged-dot so
-// a parallel caller can quantize once and let both cores read the result.
 static inline void quantize_act(const float *x, int n, int8_t *xq, float *x_scale) {
   float xmax = 1e-8f;
   for (int j = 0; j < n; j++) { float a = fabsf(x[j]); if (a > xmax) xmax = a; }
@@ -1719,7 +1501,7 @@ static inline void matvec_q8_range(const QT *t, const int8_t *xq, float x_scale,
     for (int gi = 0; gi < t->n_groups; gi++) {
       int begin = gi * t->group, end = begin + t->group;
       if (end > t->cols) end = t->cols;
-      int32_t g = 0;                       // group accumulator
+      int32_t g = 0;
       for (int j = begin; j < end; j++) {
         uint8_t byte = row[j >> 1];
         int code = (j & 1) ? (byte >> 4) : (byte & 0xF);
@@ -1731,17 +1513,12 @@ static inline void matvec_q8_range(const QT *t, const int8_t *xq, float x_scale,
   }
 }
 
-/* Scalar int8 dot product. */
 static inline int32_t llm_dot_i8(const int8_t *a, const int8_t *b, int n) {
   int32_t acc = 0;
   for (int i = 0; i < n; i++) acc += (int32_t)a[i] * (int32_t)b[i];
   return acc;
 }
 
-/* Same arithmetic as matvec_q8_range, reading pre-unpacked int8 weights.
- *
- * Keep out of line on ESP32-S3: with Arduino ESP32 3.3.10 at -O3, inlining
- * regressed inference from 95.0 to 155.2 ms/token. */
 #if defined(__GNUC__)
 __attribute__((noinline))
 #endif
@@ -1769,7 +1546,6 @@ static inline void matvec_q8(const QT *t, const float *x, float *y) {
   matvec_q8_range(t, xq, xs, y, 0, t->rows);
 }
 
-// llm_forward dispatches through MATVEC so one flag flips the whole model.
 #ifdef LLM_INT8_ACT
 #define MATVEC matvec_q8
 #else
@@ -1793,8 +1569,6 @@ static inline void rmsnorm(const float *x, const float *w, int n, float *out) {
 static inline float gelu(float x) { return 0.5f * x * (1.f + erff(x * 0.70710678f)); }
 static inline float silu(float x) { return x / (1.f + expf(-x)); }
 
-// Parse header + bind every tensor only after validating its full extent.
-// Returns 0 on success, negative on malformed/incompatible model data.
 static int llm_load(const uint8_t *base, size_t image_len, Model *m) {
   if (!base || !m || image_len < LLM_HEADER_BYTES || sizeof(float) != 4) return -2;
   const uint8_t *end = base + image_len;
@@ -1821,7 +1595,7 @@ static int llm_load(const uint8_t *base, size_t image_len, Model *m) {
   m->c.vocab = (int)in_vocab; m->out_vocab = (int)out_vocab;
   m->c.dim = hv[0]; m->c.n_layers = hv[1]; m->c.n_heads = hv[2];
   m->c.ffn = hv[3]; m->c.ple_dim = hv[4]; m->c.seq_len = hv[5]; m->c.group = hv[6];
-  // Bound every dimension before it contributes to an allocation or pointer walk.
+
   if (m->c.dim < 1 || m->c.dim > 4096 ||
       m->c.ffn < 1 || m->c.ffn > 4096 ||
       m->c.ple_dim < 1 || m->c.ple_dim > 4096 ||
@@ -1872,11 +1646,6 @@ static int llm_load(const uint8_t *base, size_t image_len, Model *m) {
   return 0;
 }
 
-/* ---- int8 staging -------------------------------------------------------
- * Costs 2x the bytes of the int4 form. The caller supplies the buffer, so
- * placement is the platform's choice. */
-/* Byte offset of the float scale array in a staged buffer. rows*cols need not
- * be a multiple of 4, so the offset is rounded up to keep the float* aligned. */
 static inline size_t llm_stage_scale_offset(const QT *t) {
   size_t w_bytes = (size_t)t->rows * t->cols * sizeof(int8_t);
   return (w_bytes + sizeof(float) - 1) & ~(size_t)(sizeof(float) - 1);
@@ -1892,9 +1661,7 @@ static inline void llm_stage_int8(QT *t, void *buffer) {
   float *sc = (float *)((uint8_t *)buffer + llm_stage_scale_offset(t));
   for (int r = 0; r < t->rows; r++) {
 #if defined(ARDUINO_ARCH_ESP32)
-    // Int8 staging can visit millions of parameters on first boot. Feed the
-    // loop-task watchdog periodically so optional model setup cannot reboot
-    // the miner before it reaches the network loop.
+
     if ((r & 31) == 0) esp_task_wdt_reset();
 #endif
     const uint8_t *row = t->codes + (size_t)r * t->row_bytes;
@@ -1912,11 +1679,6 @@ static inline void llm_stage_int8(QT *t, void *buffer) {
   t->scale8 = sc;
 }
 
-/* Stage every per-position tensor, one allocation per tensor: a multi-megabyte
- * contiguous request fails on a fragmented heap even when total free is larger.
- * Returns the number staged; a tensor whose allocation fails keeps the int4
- * path. Callers requiring a guaranteed placement compare this against
- * llm_core_stage_count(). */
 static inline int llm_stage_core_int8_alloc(Model *m, void *(*alloc)(size_t)) {
   int staged = 0;
   QT *tensors[7];
@@ -1935,16 +1697,14 @@ static inline int llm_stage_core_int8_alloc(Model *m, void *(*alloc)(size_t)) {
   return staged;
 }
 
-/* Number of tensors llm_stage_core_int8_alloc attempts. */
 static inline int llm_core_stage_count(const Model *m) {
   return 1 + 7 * m->c.n_layers;
 }
 
-// Scratch buffers, caller-allocated (host: malloc; device: PSRAM).
 typedef struct Scratch {
   float *x, *h, *qkv, *att, *g1, *g2, *ple, *tmpP, *trow, *logits;
-  float *scores; // [seq_len], reused by each attention head
-  float *kcache, *vcache; // [L * seq_len * D]
+  float *scores;
+  float *kcache, *vcache;
 #ifdef LLM_PROFILE
   struct {
     uint64_t input_us, attn_us, ffn_us, ple_us, head_us;
@@ -1959,8 +1719,6 @@ static void llm_profile_reset(Scratch *s) {
 }
 #endif
 
-// One decode step: token at position pos -> logits[V]. KV cache persists across calls.
-/* Per-layer matvec dispatch: platform hook if set, otherwise MATVEC. */
 #define LLM_LMV(m, t, x, y) \
   do { if ((m)->layer_matvec) (m)->layer_matvec((t), (x), (y)); \
        else MATVEC((t), (x), (y)); } while (0)
@@ -1972,22 +1730,18 @@ static void llm_forward(Model *m, int token, int pos, Scratch *s) {
   uint64_t profile_t0 = (uint64_t)LLM_PROFILE_NOW();
 #endif
 
-  deq_row(&m->tok_emb, token, s->x);           // embedding
+  deq_row(&m->tok_emb, token, s->x);
 
-  // ---- per-layer input: (RMSNorm(proj(x)/sqrt(D)) + table[tok]*sqrt(P)) / sqrt(2)
-  LLM_LMV(m, &m->ple_model_proj, s->x, s->tmpP); // [L*P]
+  LLM_LMV(m, &m->ple_model_proj, s->x, s->tmpP);
   float dscale = 1.f / sqrtf((float)D);
   for (int i = 0; i < L * P; i++) s->tmpP[i] *= dscale;
   for (int l = 0; l < L; l++)
     rmsnorm(s->tmpP + l * P, m->ple_proj_norm, P, s->tmpP + l * P);
-  deq_row(&m->ple_table, token, s->trow);      // [L*P]
+  deq_row(&m->ple_table, token, s->trow);
   float sp = sqrtf((float)P), inv2 = 0.70710678f;
   for (int i = 0; i < L * P; i++)
     s->ple[i] = (s->tmpP[i] + s->trow[i] * sp) * inv2;
 
-  // RoPE frequencies are identical across every head and layer at a position.
-  // Reuse trow (dead after constructing s->ple) instead of recomputing the same
-  // pow/cos/sin values L*H times.
   float *rope_c = s->trow, *rope_s = s->trow + Dh / 2;
   for (int i = 0; i < Dh / 2; i++) {
     float freq = powf(m->c.rope_theta, -2.f * i / Dh);
@@ -2000,11 +1754,11 @@ static void llm_forward(Model *m, int token, int pos, Scratch *s) {
 #endif
 
   for (int l = 0; l < L; l++) {
-    // ---- attention
+
     rmsnorm(s->x, m->attn_norm[l], D, s->h);
-    LLM_LMV(m, &m->qkv[l], s->h, s->qkv);        // [3D]
+    LLM_LMV(m, &m->qkv[l], s->h, s->qkv);
     float *q = s->qkv, *k = s->qkv + D, *v = s->qkv + 2 * D;
-    // split-half RoPE at position pos, per head
+
     for (int hh = 0; hh < H; hh++) {
       float *qh = q + hh * Dh, *kh = k + hh * Dh;
       for (int i = 0; i < Dh / 2; i++) {
@@ -2018,14 +1772,14 @@ static void llm_forward(Model *m, int token, int pos, Scratch *s) {
     float *kc = s->kcache + (size_t)l * S * D, *vc = s->vcache + (size_t)l * S * D;
     memcpy(kc + (size_t)pos * D, k, D * sizeof(float));
     memcpy(vc + (size_t)pos * D, v, D * sizeof(float));
-    // causal attention over 0..pos
+
     float scale = 1.f / sqrtf((float)Dh);
     for (int hh = 0; hh < H; hh++) {
       float *qh = q + hh * Dh;
       float *ao = s->att + hh * Dh;
       for (int i = 0; i < Dh; i++) ao[i] = 0.f;
       float maxs = -1e30f;
-      // pass 1: max for stable softmax
+
       for (int t = 0; t <= pos; t++) {
         float *kt = kc + (size_t)t * D + hh * Dh, dot = 0.f;
         for (int i = 0; i < Dh; i++) dot += qh[i] * kt[i];
@@ -2048,7 +1802,6 @@ static void llm_forward(Model *m, int token, int pos, Scratch *s) {
     s->profile.attn_us += profile_t2 - profile_t1;
 #endif
 
-    // ---- SwiGLU FFN
     rmsnorm(s->x, m->ffn_norm[l], D, s->h);
     LLM_LMV(m, &m->gate[l], s->h, s->g1);
     LLM_LMV(m, &m->up[l], s->h, s->g2);
@@ -2060,10 +1813,9 @@ static void llm_forward(Model *m, int token, int pos, Scratch *s) {
     s->profile.ffn_us += profile_t3 - profile_t2;
 #endif
 
-    // ---- PLE gate: x += RMSNorm(ple_proj(gelu(ple_gate(x)) * ple_l))
-    LLM_LMV(m, &m->ple_gate[l], s->x, s->g2);    // [P]
+    LLM_LMV(m, &m->ple_gate[l], s->x, s->g2);
     for (int i = 0; i < P; i++) s->g2[i] = gelu(s->g2[i]) * s->ple[l * P + i];
-    LLM_LMV(m, &m->ple_proj[l], s->g2, s->h);    // [D]
+    LLM_LMV(m, &m->ple_proj[l], s->g2, s->h);
     rmsnorm(s->h, m->ple_norm[l], D, s->h);
     for (int i = 0; i < D; i++) s->x[i] += s->h[i];
 #ifdef LLM_PROFILE
@@ -2073,8 +1825,7 @@ static void llm_forward(Model *m, int token, int pos, Scratch *s) {
   }
 
   rmsnorm(s->x, m->out_norm, D, s->x);
-  // output head: logits[v] = dot(out_head_row[v], x). out_head is tok_emb when
-  // the model ties them, and a separate tensor when it does not.
+
   if (m->head_matvec) m->head_matvec(&m->out_head, s->x, s->logits);
   else MATVEC(&m->out_head, s->x, s->logits);
 #ifdef LLM_PROFILE
@@ -2083,9 +1834,8 @@ static void llm_forward(Model *m, int token, int pos, Scratch *s) {
 #endif
 }
 
-#endif  // LLM_H
+#endif
 
-// --- Embedded project-local header: bpe_tokenizer.h ---
 #ifndef BPE_TOKENIZER_H
 #define BPE_TOKENIZER_H
 
@@ -2099,12 +1849,8 @@ static void llm_forward(Model *m, int token, int pos, Scratch *s) {
 #define BTK_MERGE_ENTRY_BYTES 6
 #define BTK_MAX_INPUT_BYTES 512
 
-/* Token ids and merge ranks are uint16 in the asset, so neither count can
- * exceed this. A corrupt header would otherwise send the binary search walking
- * past the end of the image. */
 #define BTK_MAX_TABLE_ENTRIES 0x10000
 
-/* bpe_encode_ascii failures. Negative so a caller can test for < 0 in bulk. */
 #define BTK_ERR_TOO_LONG (-2)
 #define BTK_ERR_NOT_ASCII (-3)
 #define BTK_ERR_CAPACITY (-4)
@@ -2127,41 +1873,25 @@ static uint32_t btk_u32(const uint8_t *p) {
          ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-// Returns 0 on success, -1 on an asset this encoder cannot read.
-//
-// asset_size is required, not advisory: the merge count is a field of the asset
-// itself, so without a length there is nothing to check it against and a
-// truncated table sends btk_merge_rank reading past the end of the image.
-// The generated header supplies TOKENIZER_ENCODER_ASSET_SIZE for this argument.
-//
-// Nothing is written to tok until every check has passed, so a rejected asset
-// cannot leave a half-populated tokenizer behind.
 static int bpe_tokenizer_load(
     const uint8_t *asset, size_t asset_size, BpeTokenizer *tok) {
   if (asset == NULL || tok == NULL) return -1;
-  /* Enough bytes to read the header and byte table before trusting any field. */
+
   if (asset_size < BTK_HEADER_BYTES + BTK_BYTE_TABLE_BYTES) return -1;
   if (memcmp(asset, "BTK1", 4) != 0) return -1;
   if (btk_u32(asset + 4) != BTK_FORMAT_VERSION) return -1;
 
   uint32_t active_vocab = btk_u32(asset + 8);
   uint32_t merge_count = btk_u32(asset + 12);
-  /* asset + 16 is reserved and deliberately not read. */
+
   uint32_t merge_base = btk_u32(asset + 20);
 
-  /* The 256 single-byte symbols are always present, so the vocabulary cannot be
-   * smaller than that. The upper bound is what a uint16 token id can address. */
   if (active_vocab < 256 || active_vocab > BTK_MAX_TABLE_ENTRIES) return -1;
   if (merge_count == 0 || merge_count > BTK_MAX_TABLE_ENTRIES) return -1;
-  /* Rank 0 must name a real token, and rank merge_count-1 must too. Both bounds
-   * matter: btk_encode_piece emits merge_base + rank as a uint16, so an id at or
-   * past active_vocab is either outside the vocabulary or a wrapped value.
-   * active_vocab is already capped above, so this also keeps the largest emitted
-   * id, merge_base + merge_count - 1, inside uint16. */
+
   if (merge_base == 0 || merge_base >= active_vocab) return -1;
   if (merge_base + merge_count > active_vocab) return -1;
 
-  /* Only now is merge_count trustworthy enough to size the table with. */
   size_t required = (size_t)BTK_HEADER_BYTES + BTK_BYTE_TABLE_BYTES +
                     (size_t)merge_count * BTK_MERGE_ENTRY_BYTES;
   if (asset_size < required) return -1;
@@ -2193,9 +1923,6 @@ static uint16_t btk_byte_id(const BpeTokenizer *tok, uint8_t byte) {
   return btk_u16(tok->byte_ids + (size_t)byte * 2);
 }
 
-// Rank of the pair, or -1 if it is not a merge. Binary search: the table is
-// sorted by key, and at 7000-odd entries a linear scan per adjacent pair per
-// round would dominate encoding.
 static int btk_merge_rank(
     const BpeTokenizer *tok, uint16_t left, uint16_t right) {
   uint32_t key = ((uint32_t)left << 16) | right;
@@ -2212,8 +1939,6 @@ static int btk_merge_rank(
   return btk_u32(entry) == key ? (int)btk_u16(entry + 4) : -1;
 }
 
-// Ranked BPE over one pre-token: repeatedly apply the lowest-ranked adjacent
-// merge until none applies.
 static int btk_encode_piece(
     const BpeTokenizer *tok,
     const uint8_t *piece,
@@ -2278,9 +2003,6 @@ static int btk_contraction_len(const uint8_t *s, int n) {
   return 0;
 }
 
-// Mirrors the Hugging Face ByteLevel pre-tokenizer over the supported ASCII
-// domain, then applies ranked BPE independently to each pre-token. Returns the
-// number of ids written, or one of the BTK_ERR_* codes.
 static int bpe_encode_ascii(
     const BpeTokenizer *tok,
     const char *text,
@@ -2324,8 +2046,7 @@ static int bpe_encode_ascii(
              !btk_ascii_letter(s[pos]) && !btk_ascii_digit(s[pos])) pos++;
     } else {
       while (pos < len && btk_ascii_space(s[pos])) pos++;
-      // Before non-whitespace, the regex leaves the last whitespace byte to be
-      // consumed as the optional prefix of the next token class.
+
       if (pos < len && pos - start > 1) pos--;
     }
 
@@ -2337,9 +2058,9 @@ static int bpe_encode_ascii(
   }
   return written;
 }
-#endif  // BPE_TOKENIZER_H
-#endif  // AI_USE_LLM
-// ======= PROTOCOL CONSTANTS =======
+#endif
+#endif
+
 static const char* const kDirName[6] = { "east", "west", "north", "south", "up", "down" };
 static const int8_t kDirDx[6] = {  1, -1,  0,  0,  0,  0 };
 static const int8_t kDirDy[6] = {  0,  0,  1, -1,  0,  0 };
@@ -2362,8 +2083,8 @@ static const int8_t kDirDz[6] = {  0,  0,  0,  0,  1, -1 };
 #define WIFI_BACKOFF      1
 #define WIFI_UP           2
 
-#define AI_NF             22   // learner feature count
-// ======= HELPERS =======
+#define AI_NF             22
+
 #define DUE(ts)   ((int32_t)((uint32_t)millis() - (uint32_t)(ts)) >= 0)
 
 static void logf_(const char* tag, const char* fmt, ...) {
@@ -2375,7 +2096,6 @@ static void logf_(const char* tag, const char* fmt, ...) {
   Serial.printf("[%8lu][MCX-%s] %s\r\n", (unsigned long)millis(), tag, buf);
 }
 
-// ── SHA256 one-shot (in-file implementation above) ─────────────────────────
 static void mcxSha256(const uint8_t* in, size_t n, uint8_t out[32]) {
   McxSha256Ctx c;
   mcxSha256Init(&c);
@@ -2384,7 +2104,7 @@ static void mcxSha256(const uint8_t* in, size_t n, uint8_t out[32]) {
   ((void)0);
 }
 
-static void hexEncode(const uint8_t* in, size_t n, char* out /* 2n+1 */) {
+static void hexEncode(const uint8_t* in, size_t n, char* out  ) {
   static const char hd[] = "0123456789abcdef";
   for (size_t i = 0; i < n; i++) {
     out[i * 2]     = hd[in[i] >> 4];
@@ -2411,7 +2131,6 @@ static bool hexDecode(const char* hex, uint8_t* out, size_t outLen) {
   return true;
 }
 
-// ── keccak256 (Ethereum flavour, 0x01 padding) ──────────────────────────────
 static const uint64_t kKeccakRC[24] = {
   0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808AULL,
   0x8000000080008000ULL, 0x000000000000808BULL, 0x0000000080000001ULL,
@@ -2483,25 +2202,13 @@ static void keccak256(const uint8_t* in, size_t n, uint8_t out[32]) {
     out[i] = (uint8_t)((st[i >> 3] >> (8 * (i & 7))) & 0xFF);
 }
 
-// ── Self-drawing maze generation (local gen) ─────────────────────────────
-// Exact port of node/PC _generate_maze_pure: same seed/size/density =>
-// same maze bytes and same maze_root (keccak256 of flat z,y,x wall bytes).
-// ConsensusRng: keccak256("MCXPOGRNGV1" || seed || counter_be64) stream,
-// randbelow with 256-bit rejection sampling, identical stream consumption:
-// BSP carve, Fisher-Yates shuffle of open cells, density walls, corridor
-// pass. Wall acceptance is the exact articulation predicate the node
-// evaluates (walling keeps open graph connected iff the candidate's open
-// neighbours stay connected without it); it consumes no RNG.
-// Memory: 1 byte/cell maze + 1 byte/cell visited + 2 bytes/cell queue +
-// 2 bytes/cell open list. Dim 24: 13.5 + 13.5 + 27 + 27 = ~81 KiB peak
-// scratch, freed after generation (maze buffer kept by caller).
 struct McxConsensusRng {
   uint8_t seed[64];
   size_t seedLen;
   uint64_t counter;
 };
 static uint32_t mcxRandbelow(McxConsensusRng* r, uint32_t upper) {
-  // limit = 2^256 - (2^256 % upper); reject value >= limit.
+
   uint32_t rem = 1 % upper;
   for (int i = 0; i < 256; i++) rem = (uint32_t)(((uint64_t)rem * 2) % upper);
   for (;;) {
@@ -2513,7 +2220,7 @@ static uint32_t mcxRandbelow(McxConsensusRng* r, uint32_t upper) {
     uint8_t v[32];
     keccak256(in, 11 + r->seedLen + 8, v);
     if (rem != 0) {
-      // limit bytes = 2^256 - rem (big-endian); reject v >= limit.
+
       uint8_t lim[32];
       memset(lim, 0xFF, 32);
       uint32_t borrow = rem - 1;
@@ -2531,7 +2238,7 @@ static uint32_t mcxRandbelow(McxConsensusRng* r, uint32_t upper) {
   }
 }
 struct McxGenCtx {
-  uint8_t* cells;   // 1 = wall, 0 = open, index (z*size+y)*size+x
+  uint8_t* cells;
   uint8_t* vis;
   uint16_t* que;
   int size;
@@ -2545,7 +2252,7 @@ static void mcxGenYield(McxGenCtx* g) {
   if ((++g->yieldCtr & 0x3F) == 0) {
 #if defined(ARDUINO_ARCH_ESP32)
     esp_task_wdt_reset();
-    delay(1);  // feed IDLE/WDT; drawing flag already sent to node
+    delay(1);
 #endif
   }
 }
@@ -2581,8 +2288,7 @@ static void mcxGenCarve(McxGenCtx* g, int x0, int y0, int z0, int x1, int y1, in
   passage[axis] += 1;
   g->cells[mcxGenIdx(g, passage[0], passage[1], passage[2])] = 0;
 }
-// BFS over open cells from startIdx (never entering blockedIdx, -1 = none).
-// Returns visited count; vis[] left marked for visited cells.
+
 static int mcxGenBfs(McxGenCtx* g, int startIdx, int blockedIdx) {
   int size = g->size, cells = size * size * size;
   memset(g->vis, 0, (size_t)cells);
@@ -2608,8 +2314,7 @@ static int mcxGenBfs(McxGenCtx* g, int startIdx, int blockedIdx) {
 static bool mcxGenConnected(McxGenCtx* g, int totalOpen) {
   return mcxGenBfs(g, 0, -1) == totalOpen;
 }
-// Exact articulation predicate: wall (x,y,z) iff its open neighbours stay
-// connected without it. Caller guarantees maze connected before the wall.
+
 static bool mcxGenTryWall(McxGenCtx* g, int x, int y, int z) {
   mcxGenYield(g);
   int size = g->size;
@@ -2621,15 +2326,12 @@ static bool mcxGenTryWall(McxGenCtx* g, int x, int y, int z) {
     int ni = mcxGenIdx(g, nx, ny, nz);
     if (!g->cells[ni]) nbrs[nn++] = ni;
   }
-  if (nn == 0) return false;  // cannot happen in a connected maze; fail safe
+  if (nn == 0) return false;
   if (nn > 1) {
-    // Local 2-step fast path (node _local_wall_keeps_connected): neighbours
-    // sharing an open diagonal cell are linked without the candidate; if
-    // all link into one component the wall is provably safe. Exact same
-    // decision as the BFS below, which runs only when this cannot prove it.
+
     int parent[6];
     for (int i = 0; i < nn; i++) parent[i] = i;
-    // neighbour direction indices in D order, recovered from offsets
+
     int dirs[6], nd = 0;
     for (int d = 0; d < 6; d++) {
       int nx = x + D[d][0], ny = y + D[d][1], nz = z + D[d][2];
@@ -2668,7 +2370,7 @@ static bool mcxGenTryWall(McxGenCtx* g, int x, int y, int z) {
   g->cells[mcxGenIdx(g, x, y, z)] = 1;
   return true;
 }
-// Generate into a fresh malloc'd buffer (caller owns). NULL on bad input/OOM.
+
 static uint8_t* mcxGenerateMazeLocal(const char* seedHex, int size, int densityPpm) {
   if (!seedHex || size < 5 || size > MAX_MAZE_DIM) return NULL;
   size_t hexLen = strlen(seedHex);
@@ -2757,22 +2459,20 @@ static uint8_t* mcxGenerateMazeLocal(const char* seedHex, int size, int densityP
   return g.cells;
 }
 
-// ── secp256k1 signing (micro-ecc) ───────────────────────────────────────────
-static uint8_t gPriv[32];   // declared early: mcxSign below needs it
+static uint8_t gPriv[32];
 
 static int mcxUeccRng(uint8_t* dest, unsigned size) {
   for (unsigned i = 0; i < size; i++) dest[i] = (uint8_t)(esp_random() & 0xFF);
   return 1;
 }
 
-// secp256k1 n/2 (big-endian). s above this must be flipped to n-s (low-s).
 static const uint8_t kSecpNHalf[32] = {
   0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
   0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
   0x5D, 0x57, 0x6E, 0x73, 0x57, 0xA4, 0x50, 0x1D,
   0xDF, 0xE9, 0x2F, 0x46, 0x68, 0x1B, 0x20, 0xA0
 };
-// secp256k1 n (big-endian)
+
 static const uint8_t kSecpN[32] = {
   0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
   0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
@@ -2785,7 +2485,7 @@ static bool isHighS(const uint8_t s[32]) {
 }
 
 static void negateS(uint8_t s[32]) {
-  // s = n - s, 256-bit big-endian borrow arithmetic.
+
   uint32_t borrow = 0;
   for (int i = 31; i >= 0; i--) {
     uint32_t sub = (uint32_t)kSecpN[i] - s[i] - borrow;
@@ -2794,7 +2494,6 @@ static void negateS(uint8_t s[32]) {
   }
 }
 
-// ECDSA(SHA256(msg)) -> 128 lowercase hex (r||s, low-s) — matches sign_bytes().
 static bool mcxSign(const uint8_t* msg, size_t len, char outHex[129]) {
   uint8_t h[32], sig[64];
   mcxSha256(msg, len, h);
@@ -2803,21 +2502,7 @@ static bool mcxSign(const uint8_t* msg, size_t len, char outHex[129]) {
   hexEncode(sig, 64, outHex);
   return true;
 }
-// ======= MINI JSON (block signing) =======
-// Canonical JSON reproducing Python:
-//   json.dumps(v, sort_keys=True, separators=(",",":"), ensure_ascii=False)
-// Numbers keep their ORIGINAL text (the node emitted Python repr already, so
-// byte-preservation is exact). Strings are decoded and re-escaped with
-// json.dumps(ensure_ascii=False) rules. Excluded top-level fields (hash,
-// signature, pqc_signature, finalized) are dropped only at emit root — the
-// server's block_signing_payload() strips only the top-level dict.
 
-
-// MiniJSON types are embedded unconditionally above so this parser remains
-// available even when AI_USE_LLM is disabled.
-
-// local patch: a JSON parse may use heap in 4 KB chunks, but must never eat the last
-// MCX_ARENA_HEAP_RESERVE bytes: Wi-Fi/lwIP/mbedTLS allocate from the same heap.
 static inline size_t mcxFreeHeap() { return (size_t)ESP.getFreeHeap(); }
 
 static void arenaRelease(Arena* a);
@@ -2826,7 +2511,7 @@ static void* arenaAlloc(Arena* a, size_t bytes) {
   if (bytes > SIZE_MAX - 7u - MCX_ARENA_HDR) return NULL;
   bytes = (bytes + 7u) & ~(size_t)7u;
   if (a->grow) {
-    // Chunked mode: a fragmented ESP32 heap has no 100+ KB block but plenty of 4 KB ones.
+
     if (!a->base || bytes > a->cap - a->used) {
       size_t need = MCX_ARENA_HDR + bytes;
       size_t sz = need > MCX_ARENA_CHUNK ? need : MCX_ARENA_CHUNK;
@@ -2850,16 +2535,12 @@ static void* arenaAlloc(Arena* a, size_t bytes) {
   return p;
 }
 
-// local patch: free every chunk of a chunked Arena (and forget the current block)
 static void arenaRelease(Arena* a) {
   ArenaChunk* c = a->chunks;
   while (c) { ArenaChunk* n = c->next; free(c); c = n; }
   a->chunks = NULL; a->base = NULL; a->cap = 0; a->used = 0; a->total = 0;
 }
 
-// Validate raw UTF-8 before JSON parsing/canonical signing. Invalid UTF-8 can be
-// replaced by terminal/logging layers with '?' and, more importantly, different
-// decoders may hash different byte sequences. Valid non-ASCII UTF-8 is preserved.
 static bool mcxValidUtf8(const uint8_t* s, size_t n) {
   if (!s && n) return false;
   size_t i = 0;
@@ -2932,9 +2613,6 @@ static bool mjHex4(const char* s, const char* end, uint32_t* cp) {
   return true;
 }
 
-// Two-pass sizing: exact decoded length of the string starting at s
-// (just after the opening quote). Decoded output is never longer than the
-// raw span, but sizing exactly keeps the arena small for many-keyed objects.
 static bool mjStringNeed(const char* s, const char* end, size_t* need) {
   size_t n = 0;
   while (s < end) {
@@ -2957,19 +2635,18 @@ static bool mjStringNeed(const char* s, const char* end, size_t* need) {
           n += 4;
         } else return false;
       } else {
-        if (cp >= 0xDC00 && cp <= 0xDFFF) return false; // orphan low surrogate
+        if (cp >= 0xDC00 && cp <= 0xDFFF) return false;
         n += (cp < 0x80) ? 1 : (cp < 0x800) ? 2 : 3;
       }
     } else {
-      n += 1;   // \" \\ \/ \b \f \n \r \t or invalid (validated in pass 2)
+      n += 1;
     }
   }
   return false;
 }
 
-// Decode a JSON string (q->p just after the opening quote). Returns arena ptr.
 static char* mjParseString(MjParser* q, uint32_t* outLen) {
-  if (q->zc) {   // local patch (block signing): no escape in the string -> use it in place, not NUL-terminated
+  if (q->zc) {
     const char* b = q->p;
     const char* e = b;
     while (e < q->end && *e != '"' && *e != '\\' && (uint8_t)*e >= 0x20) e++;
@@ -3041,8 +2718,6 @@ static Mj* mjNew(MjParser* q, MjType t) {
   return v;
 }
 
-// local patch (block signing): end of the object/array that starts at s ('{' or '['), string-aware, or
-// NULL if it does not close inside [s,end). Only brackets are matched; the content is checked when parsed.
 static const char* mjSpanEnd(const char* s, const char* end) {
   int depth = 0;
   bool inStr = false;
@@ -3066,8 +2741,7 @@ static Mj* mjParseValueDepth(MjParser* q, unsigned depth) {
   if (q->fail || q->p >= q->end) { q->fail = true; return NULL; }
   char c = *q->p;
   if (q->lazyMin && depth >= 2 && (c == '{' || c == '[')) {
-    // Block signing: a 50+ KB block as a tree needs more RAM than the chip has. Medium containers
-    // (one maze update, ~1 KB) are kept as text and parsed only while being emitted, one at a time.
+
     const char* e = mjSpanEnd(q->p, q->end);
     if (e && (uint32_t)(e - q->p) >= q->lazyMin && (uint32_t)(e - q->p) < q->lazyMax) {
       Mj* v = mjNew(q, MJ_RAW);
@@ -3096,7 +2770,7 @@ static Mj* mjParseValueDepth(MjParser* q, unsigned depth) {
       if (!k) return NULL;
       for (uint32_t j = 0; j < n; ++j) {
         if (kv[j].kl == klen && memcmp(kv[j].k, k, klen) == 0) {
-          q->fail = true; return NULL; // duplicate JSON keys are ambiguous for signatures
+          q->fail = true; return NULL;
         }
       }
       mjSkipWs(q);
@@ -3124,7 +2798,7 @@ static Mj* mjParseValueDepth(MjParser* q, unsigned depth) {
     q->p++;
     Mj* v = mjNew(q, MJ_ARR);
     if (!v) return NULL;
-    uint32_t cap = 4, n = 0;     // local patch: was 16 (64 bytes for every [x,y,z])
+    uint32_t cap = 4, n = 0;
     Mj** it = (Mj**)arenaAlloc(q->a, cap * sizeof(Mj*));
     if (!it) { q->fail = true; return NULL; }
     mjSkipWs(q);
@@ -3206,12 +2880,11 @@ static Mj* mjParseValueDepth(MjParser* q, unsigned depth) {
 
 static Mj* mjParseValue(MjParser* q) { return mjParseValueDepth(q, 0); }
 
-// Append key/value (used to inject producer_pub / hash / signature).
 static bool mjObjAppend(Mj* obj, Arena* a, const char* key, const char* val) {
   if (!obj || obj->t != MJ_OBJ) return false;
   uint32_t n = obj->obj.n;
   size_t kl = strlen(key), vl = strlen(val);
-  // never emit duplicate keys: replace an existing value in place
+
   for (uint32_t i = 0; i < n; i++) {
     MjKV* kv = &obj->obj.kv[i];
     if (kv->kl == kl && memcmp(kv->k, key, kl) == 0) {
@@ -3257,7 +2930,7 @@ static bool mjIsExcluded(const MjKV* kv) {
 
 static void outRaw(OutBuf* o, const char* s, size_t n) {
   if (o->fail) return;
-  if (o->sink) {            // local patch: streaming mode, hand each full buffer to the sink
+  if (o->sink) {
     while (n) {
       size_t room = o->cap - o->len;
       if (room == 0) {
@@ -3278,7 +2951,6 @@ static void outRaw(OutBuf* o, const char* s, size_t n) {
 }
 static void outCh(OutBuf* o, char c) { outRaw(o, &c, 1); }
 
-// json.dumps(..., ensure_ascii=False) string escaping.
 static void outJsonString(OutBuf* o, const char* s, uint32_t n) {
   outCh(o, '"');
   for (uint32_t i = 0; i < n; i++) {
@@ -3317,7 +2989,7 @@ static void mjEmit(Mj* v, OutBuf* o, bool sort, bool dropExcludedAtRoot, int dep
     case MJ_BOOL: outRaw(o, v->b ? "true" : "false", v->b ? 4 : 5); break;
     case MJ_NUM:  outRaw(o, v->num.s, v->num.len); break;
     case MJ_STR:  outJsonString(o, v->str.s, v->str.len); break;
-    case MJ_RAW: {   // parse the kept text now, emit it, free it: memory is one element, not the whole block
+    case MJ_RAW: {
       Arena a; a.base = NULL; a.cap = 0; a.used = 0; a.grow = true; a.budget = (size_t)1 << 20; a.reserve = 8u * 1024u;
       MjParser tp; tp.p = v->num.s; tp.end = v->num.s + v->num.len; tp.a = &a; tp.fail = false; tp.zc = true;
       Mj* sub = mjParseValue(&tp);
@@ -3368,8 +3040,7 @@ static void mjEmit(Mj* v, OutBuf* o, bool sort, bool dropExcludedAtRoot, int dep
     }
   }
 }
-// local patch (block signing): incremental UTF-8 check with the same rules as mcxValidUtf8, so the
-// signed block can be validated piece by piece while it is streamed instead of from one buffer.
+
 struct Utf8Stream { uint32_t left = 0; uint8_t lo = 0x80, hi = 0xBF; bool bad = false; };
 static void utf8StreamFeed(Utf8Stream* u, const char* s, size_t n) {
   for (size_t i = 0; i < n && !u->bad; i++) {
@@ -3388,8 +3059,6 @@ static void utf8StreamFeed(Utf8Stream* u, const char* s, size_t n) {
 }
 static bool utf8StreamOk(const Utf8Stream* u) { return !u->bad && u->left == 0; }
 
-// Emit  prefix + canonical(block) + '}'  through `sink` using the scratch buffer buf[cap]. Used twice
-// per signed block (count pass, then send pass) so no contiguous copy of the block is ever needed.
 static bool blkEmitSigned(Mj* block, const char* prefix, size_t pn, char* buf, size_t cap,
                           void (*sink)(void*, const char*, size_t), void* ctx) {
   OutBuf o; o.p = buf; o.cap = cap; o.len = 0; o.fail = false; o.sink = sink; o.sinkCtx = ctx;
@@ -3407,19 +3076,6 @@ static void blkCountSink(void* c, const char* p, size_t n) {
   b->n += n;
   utf8StreamFeed(&b->u, p, n);
 }
-
-// ── ArduinoJson shim (MiniJSON-backed) ─────────────────────────────────────
-// Drop-in replacement for the small ArduinoJson API this sketch uses, built
-// on the file's own MiniJSON parser (single-pass, arena-allocated, bounded:
-// arena = payload_len * 24 + 32 KiB, freed when the document goes out of
-// scope). No third-party library needed.
-//   JsonDocument doc; deserializeJson(doc, payload, len);
-//   doc["key"] | default   (int, int64_t, bool, const char*)
-//   doc["key"].as<T>()     (T = int, int64_t, bool, const char*,
-//                            JsonArrayConst, JsonObjectConst, JsonVariantConst)
-//   .isNull() / .is<T>() / .size() / arr[i] / obj["key"]
-// Numbers keep MiniJSON's lazy text form and are parsed on access; strings
-// are the arena-decoded values (valid for the document's lifetime).
 
 class DeserializationError {
  public:
@@ -3546,7 +3202,7 @@ class JsonVariantConst {
   JsonVariantConst() : _v(NULL) {}
   explicit JsonVariantConst(const Mj* v) : _v(v) {}
   bool isNull() const { return _v == NULL || _v->t == MJ_NULL; }
-  const Mj* rawMj() const { return _v; }   // local patch (diagnostic)
+  const Mj* rawMj() const { return _v; }
   template <typename T> bool is() const { return _is((T*)nullptr); }
   template <typename T> T as() const { return _as((T*)nullptr); }
   JsonVariantConst operator[](const char* key) const {
@@ -3602,8 +3258,8 @@ class JsonVariantConst {
   const char* _as(const char**) const {
     return (_v && _v->t == MJ_STR) ? _v->str.s : (const char*)NULL;
   }
-  JsonArrayConst _as(JsonArrayConst*) const;    // defined below (needs JsonArrayConst)
-  JsonObjectConst _as(JsonObjectConst*) const;  // defined below
+  JsonArrayConst _as(JsonArrayConst*) const;
+  JsonObjectConst _as(JsonObjectConst*) const;
   JsonVariantConst _as(JsonVariantConst*) const { return *this; }
 };
 
@@ -3636,8 +3292,6 @@ class JsonObjectConst {
   const Mj* _v;
 };
 
-// Wrapper conversions that need the complete wrapper types (defined here,
-// after all three wrapper classes).
 inline JsonArrayConst JsonVariantConst::_as(JsonArrayConst*) const {
   return JsonArrayConst(_v && _v->t == MJ_ARR ? _v : NULL);
 }
@@ -3653,13 +3307,13 @@ class JsonDocument {
     _a.used = 0;
   }
   ~JsonDocument() { _release(); }
-  void _release() { arenaRelease(&_a); }   // local patch: free every chunk
+  void _release() { arenaRelease(&_a); }
   JsonDocument(const JsonDocument&) = delete;
   JsonDocument& operator=(const JsonDocument&) = delete;
   JsonVariantConst operator[](const char* key) const {
     return JsonVariantConst(mjFindKey(_root, key));
   }
-  // Internal: used by deserializeJson. Parses payload into the arena.
+
   bool _parse(const char* payload, size_t len, DeserializationError& err) {
     _release();
     _root = NULL;
@@ -3671,8 +3325,7 @@ class JsonDocument {
       err = DeserializationError(DeserializationError::NoMemory);
       return false;
     }
-    // Same ceiling as before (len*24 + 32 KiB, plus a little slack for chunk headers and tails),
-    // but it is no longer one malloc: pieces are taken only as the parse needs them.
+
     size_t maxCap = len * 24 + 32768;
     _a.grow = true;
     _a.full = false;
@@ -3707,13 +3360,12 @@ static DeserializationError deserializeJson(JsonDocument& doc, const char* paylo
   return err;
 }
 
-// ======= MINING STATE =======
-static char gPubHex[131];           // 04 + 128 hex
-static char gWallet[48];            // 0x + 40 hex (lowercase)
-static char gMinerId[48];           // PC_ + 32 upper hex
+static char gPubHex[131];
+static char gWallet[48];
+static char gMinerId[48];
 static bool gPrivFromConfig = false;
-static int64_t  gBalance = -1;      // wallet balance in subunits (1 MCX = 1000000); -1 = unknown yet
-static uint32_t gLastBalanceMs = 0; // last balance poll
+static int64_t  gBalance = -1;
+static uint32_t gLastBalanceMs = 0;
 static bool gLlmReady = false;
 #ifdef LED_BUILTIN
 #define MCX_STEP_LED_PIN LED_BUILTIN
@@ -3734,47 +3386,42 @@ static int      gPhase = PH_WIFI;
 static uint32_t gLastFrameMs = 0;
 static uint32_t gConnectedMs = 0;
 static uint32_t gRegisterSentMs = 0;
-static bool     gRegisterDeferred = false;  // WS up, waiting for NTP before register
+static bool     gRegisterDeferred = false;
 static uint32_t gRegisterWaitStartMs = 0;
-static bool     gWsBegun = false;   // begin() called exactly once (see wsEnsureBegun)
-static char     gNodeHost[64] = ""; // active node host (MCX_NODE_HOST)
-static uint16_t gNodePort = 0;      // active node port
+static bool     gWsBegun = false;
+static char     gNodeHost[64] = "";
+static uint16_t gNodePort = 0;
 static uint8_t  gRegFailStreak = 0;
-static bool     gConnectedSinceBegin = false; // any CONNECTED since last begin()
-static uint32_t gWsBeginMs = 0;         // millis() of the current begin()
-static uint32_t gLastRepickMs = 0;      // millis() of the last re-pick
+static bool     gConnectedSinceBegin = false;
+static uint32_t gWsBeginMs = 0;
+static uint32_t gLastRepickMs = 0;
 static bool     gNtpOk = false;
-static bool     gNtpDead = false;   // NTP unreachable: proceed without time sync (see ntpWatchdog)
+static bool     gNtpDead = false;
 static uint32_t gNtpWaitStartMs = 0;
 static bool     gMazeTooBig = false;
-static uint32_t gLocalGenOk = 0, gLocalGenMismatch = 0, gLocalGenFail = 0; // latest maze exceeds MAX_MAZE_DIM: wait loudly, do not reconnect-spin
+static uint32_t gLocalGenOk = 0, gLocalGenMismatch = 0, gLocalGenFail = 0;
 static bool     gMazeAskDone = false;
-static uint32_t gLastPingMs = 0;      // last uptime_ping sent
+static uint32_t gLastPingMs = 0;
 
 static int      gAwait = AWAIT_NONE;
 static uint32_t gAwaitStartMs = 0;
-static uint32_t gLastResyncMs = 0;  // last get_maze_state sent (hammer guard)
+static uint32_t gLastResyncMs = 0;
 static uint8_t  gAwaitFails = 0;
 
-// maze
 static uint8_t* gCells = NULL;
 static int      gCellsCap = 0;
-static uint8_t* gSealed = NULL;  // 1 byte/cell: reported-sealed (tracked separately from walls)
+static uint8_t* gSealed = NULL;
 static int      gDim = 0;
 static int8_t   gCur[3]  = { 0, 0, 0 };
 static int8_t   gGoal[3] = { 0, 0, 0 };
-static int64_t  gNonce = 0;       // last ACCEPTED move nonce
+static int64_t  gNonce = 0;
 static int64_t  gGrowth = 0;
 static bool     gHasMaze = false;
-static int8_t   gGhost[3] = { 0, 0, 0 }; // latest ghost cell from the node
-static bool     gHasGhost = false;      // ghost known (size > 5 only)
-static bool     gBfsIgnoreSealed = false; // current BFS may cross reported-sealed cells
-static bool     gBfsIgnoreGhost = false;  // current BFS may cross the ghost cell
-// Streamed maze (fix 1): a message's "maze" array is parsed by the
-// streaming parser straight into a 1-byte-per-cell buffer instead of the
-// generic JSON arena. adoptMazeArr() consumes it; clearStreamedMaze()
-// drops it (called at the end of every handleMessage, so it never leaks
-// into the next message).
+static int8_t   gGhost[3] = { 0, 0, 0 };
+static bool     gHasGhost = false;
+static bool     gBfsIgnoreSealed = false;
+static bool     gBfsIgnoreGhost = false;
+
 static uint8_t* gStreamCells = NULL;
 static int      gStreamDim = 0;
 static bool     gStreamValid = false;
@@ -3789,15 +3436,13 @@ static void clearSealedSet() {
   if (gSealed && gCellsCap > 0) memset(gSealed, 0, (size_t)gCellsCap);
 }
 
-// BFS scratch
 static uint8_t* gVis = NULL;
-// local patch: int16 (cell index < 24^3 = 13824 < 32767, and -1), half the memory of int32
+
 static_assert(MAX_MAZE_DIM * MAX_MAZE_DIM * MAX_MAZE_DIM < 32767, "BFS arrays are int16");
 static int16_t* gPar = NULL;
 static int16_t* gQue = NULL;
 static int      gBfsCap = 0;
 
-// deferred memory challenge
 static bool     gChalPending = false;
 static char     gChalSeedB64[64];
 static uint8_t  gChalSeed[32];
@@ -3809,9 +3454,8 @@ static bool     gChalOuterInit = false;
 static uint32_t gChalSeedWords[8] = {0};
 static uint32_t gChalStartMs = 0;
 static uint32_t gChalNextLogPct = 25;
-static bool     gChalHw = false;  // HW inner hashes (probe-verified)
+static bool     gChalHw = false;
 
-// deferred PoW
 static bool     gPowPending = false;
 static bool     gPowSolved = false;
 static char     gPowSeed[160];
@@ -3819,13 +3463,11 @@ static int      gPowDiff = 5;
 static uint64_t gPowNonce = 0;
 static uint32_t gPowStartMs = 0;
 
-// WiFi watchdog
 static int      gWifiState = WIFI_ATTEMPT;
 static uint32_t gWifiAttemptMs = 0;
 static uint32_t gWifiBackoffMs = 0;
 static uint32_t gWifiRetryAtMs = 0;
 
-// AI learner
 static float gW[AI_NF];
 static float gEps = AI_EPS_START;
 static float gWallHeat = 0.0f;
@@ -3845,17 +3487,16 @@ static Scratch gScratch;
 static BpeTokenizer gBpe;
 static bool gModelLoaded = false, gBpeLoaded = false;
 static int gLlmStagedTensors = -1;
-// Owned only when loaded from LittleFS / allocated for scratch. Compile-time
-// embedded assets are borrowed and must never be freed by this sketch.
+
 static uint8_t* gLlmModelStorage = NULL;
 static uint8_t* gLlmTokenizerStorage = NULL;
 static uint8_t* gLlmScratchStorage = NULL;
 #endif
-// ======= CRYPTO IDENTITY =======
+
 static bool deriveIdentity(const char* privHexOverride) {
   const char* hx = privHexOverride;
   if (!hx || !*hx) hx = MCX_PRIVKEY_HEX;
-  if (hx && hx[0] == '0' && (hx[1] == 'x' || hx[1] == 'X')) hx += 2;  // web wallet shows 0x + 64 hex
+  if (hx && hx[0] == '0' && (hx[1] == 'x' || hx[1] == 'X')) hx += 2;
   gPrivFromConfig = (hx && *hx);
   if (gPrivFromConfig) {
     if (!hexDecode(hx, gPriv, 32)) {
@@ -3863,8 +3504,7 @@ static bool deriveIdentity(const char* privHexOverride) {
       return false;
     }
   } else {
-    // Keep a stable miner identity across reboots. Without this, each boot
-    // generated an unprinted throwaway key, changing the wallet and miner ID.
+
     Preferences prefs;
     if (!prefs.begin("mcx-ident", false)) {
       logf_("ID", "ERROR: NVS unavailable; cannot persist miner identity");
@@ -3924,7 +3564,6 @@ static bool deriveIdentity(const char* privHexOverride) {
   strncpy(gWallet, derivedWallet, sizeof(gWallet) - 1);
   gWallet[sizeof(gWallet) - 1] = 0;
 
-  // Server enforces PC_ + SHA256(wallet + "_mcx_miner").hexdigest()[:32].upper()
   char idMsg[96];
   snprintf(idMsg, sizeof(idMsg), "%s_mcx_miner", gWallet);
   uint8_t idDigest[32];
@@ -3950,7 +3589,6 @@ static bool deriveIdentity(const char* privHexOverride) {
     gMinerId[sizeof(gMinerId) - 1] = 0;
   }
 
-  // self-test: sign + verify round trip
   char sig[129];
   bool okSign = mcxSign((const uint8_t*)"MCXESPSELFTEST", 14, sig);
   bool okVerify = false;
@@ -3967,7 +3605,7 @@ static bool deriveIdentity(const char* privHexOverride) {
   logf_("ID", "sig self-test: %s", (okSign && okVerify) ? "PASS" : "FAIL");
   return okSign && okVerify;
 }
-// ======= BFS PATH PLANNER =======
+
 static bool ensureMazeCap(int cells) {
   if (cells <= gCellsCap) return true;
   uint8_t* nc = (uint8_t*)realloc(gCells, (size_t)cells);
@@ -3975,8 +3613,7 @@ static bool ensureMazeCap(int cells) {
   gCells = nc;
   uint8_t* ns = (uint8_t*)realloc(gSealed, (size_t)cells);
   if (!ns) return false;
-  // Zero only the newly added region; the tracked sealed set for the
-  // cells that already existed survives a growth.
+
   if (cells > gCellsCap) memset(ns + gCellsCap, 0, (size_t)(cells - gCellsCap));
   gSealed = ns;
   gCellsCap = cells;
@@ -3998,8 +3635,6 @@ static bool ensureBfsCap(int cells) {
   return true;
 }
 
-// local patch: once the heap is too fragmented to grow the maze buffers, reconnecting never
-// helps (observed: endless "alloc failed for 3375 cells" loop). A restart gives a clean heap.
 static uint8_t gMazeAllocFails = 0;
 static void mazeAllocFailed(int cells) {
   logf_("MAZE", "alloc failed for %d cells (heap %u, largest block %u)", cells,
@@ -4017,12 +3652,6 @@ static inline bool inBounds(int x, int y, int z) {
   return x >= 0 && y >= 0 && z >= 0 && x < gDim && y < gDim && z < gDim;
 }
 
-// Reported-sealed cells are tracked separately from base walls (gSealed):
-// the node bakes them into the maze arrays it sends, but validates moves
-// against the base maze only (SEAL-1 — the PC miner probes and learns the
-// same). BFS treats them as walls normally, and as open only in the
-// sealed-in fallback (miningTick) — crossing one is how a sealed-in miner
-// recovers instead of stalling forever.
 static inline bool isSealedCell(int x, int y, int z) {
   return gSealed != NULL && inBounds(x, y, z) && gSealed[cellIdx(x, y, z)] != 0;
 }
@@ -4032,11 +3661,6 @@ static inline void clearBfsModes() {
   gBfsIgnoreSealed = false;
 }
 
-// Ghost cell from the node: the ghost chases the miner, so BFS must route
-// around it instead of through it. Never block the miner's own cell or the
-// goal cell: a stale ghost report (or the ghost standing on us / on the
-// goal) must not make BFS report "no path" from where we already stand
-// or to where we must go.
 static inline bool isGhostCell(int x, int y, int z) {
   if (!gHasGhost || gBfsIgnoreGhost) return false;
   if (x != gGhost[0] || y != gGhost[1] || z != gGhost[2]) return false;
@@ -4048,20 +3672,17 @@ static inline bool isGhostCell(int x, int y, int z) {
 static inline bool isOpen(int x, int y, int z) {
   if (!inBounds(x, y, z)) return false;
   if (gCells[cellIdx(x, y, z)] == 0) return !isGhostCell(x, y, z);
-  // Reported-sealed cell: a wall in the local copy, but crossable as a
-  // last resort (fallback BFS only) — the node accepts the move.
+
   if (gBfsIgnoreSealed && isSealedCell(x, y, z)) return !isGhostCell(x, y, z);
   return false;
 }
 
-// BFS from s to g. Returns: 1 = first step found (out = next cell),
-// 0 = s == g, -1 = unreachable.
 static int bfsFirstStep(const int8_t s[3], const int8_t g[3], int out[3]) {
   int cells = gDim * gDim * gDim;
   if (s[0] == g[0] && s[1] == g[1] && s[2] == g[2]) return 0;
   if (!isOpen(g[0], g[1], g[2]) || !isOpen(s[0], s[1], s[2])) return -1;
   memset(gVis, 0, (size_t)cells);
-  memset(gPar, 0xFF, (size_t)cells * sizeof(int16_t));   // -1
+  memset(gPar, 0xFF, (size_t)cells * sizeof(int16_t));
   int head = 0, tail = 0;
   int si = cellIdx(s[0], s[1], s[2]);
   int gi = cellIdx(g[0], g[1], g[2]);
@@ -4086,7 +3707,7 @@ static int bfsFirstStep(const int8_t s[3], const int8_t g[3], int out[3]) {
     }
   }
   if (!found) return -1;
-  // walk back from goal to the cell right after s
+
   int node = gi;
   while (gPar[node] != si && gPar[node] != -1) node = gPar[node];
   if (gPar[node] != si) return -1;
@@ -4095,7 +3716,7 @@ static int bfsFirstStep(const int8_t s[3], const int8_t g[3], int out[3]) {
   out[2] = node / (gDim * gDim);
   return 1;
 }
-// ======= AI =======
+
 static void computeOpen(int open[6]) {
   for (int d = 0; d < 6; d++)
     open[d] = isOpen(gCur[0] + kDirDx[d], gCur[1] + kDirDy[d], gCur[2] + kDirDz[d]) ? 1 : 0;
@@ -4103,19 +3724,19 @@ static void computeOpen(int open[6]) {
 
 static void aiFeatures(const int open[6], int a, float phi[AI_NF]) {
   memset(phi, 0, sizeof(float) * AI_NF);
-  phi[a] = 1.0f;                                   // 0..5   one-hot
-  if (open[a]) phi[6 + a] = 1.0f;                  // 6..11  open
+  phi[a] = 1.0f;
+  if (open[a]) phi[6 + a] = 1.0f;
   int dx = gGoal[0] - gCur[0];
   int dy = gGoal[1] - gCur[1];
   int dz = gGoal[2] - gCur[2];
   int dot = dx * kDirDx[a] + dy * kDirDy[a] + dz * kDirDz[a];
-  phi[12 + a] = dot > 0 ? 1.0f : (dot < 0 ? -0.5f : 0.0f);   // 12..17 toward goal
-  phi[18] = gWallHeat;                            // 18     recent wall heat
+  phi[12 + a] = dot > 0 ? 1.0f : (dot < 0 ? -0.5f : 0.0f);
+  phi[18] = gWallHeat;
   int oc = 0;
   for (int i = 0; i < 6; i++) if (open[i]) oc++;
-  phi[19] = oc / 6.0f;                            // 19     openness
-  phi[20] = 1.0f;                                 // 20     bias
-  phi[21] = (gLlmPref >= 0 && a == gLlmPref) ? 1.0f : 0.0f;  // 21 LLM prior
+  phi[19] = oc / 6.0f;
+  phi[20] = 1.0f;
+  phi[21] = (gLlmPref >= 0 && a == gLlmPref) ? 1.0f : 0.0f;
 }
 
 static float aiQ(const float phi[AI_NF]) {
@@ -4124,8 +3745,6 @@ static float aiQ(const float phi[AI_NF]) {
   return q;
 }
 
-// pick direction: BFS step normally, epsilon-greedy learner override, else
-// best open learner action if BFS is blocked.
 static int aiChoose(int bfsDir, const int open[6]) {
   bool explore = ((int)(esp_random() % 10000) < (int)(gEps * 10000.0f));
   if (explore) {
@@ -4140,8 +3759,7 @@ static int aiChoose(int bfsDir, const int open[6]) {
     if (bestA >= 0) return bestA;
   }
   if (bfsDir >= 0 && open[bfsDir]) return bfsDir;
-  // BFS blocked: learner picks among open cells (exploration to find paths
-  // after maze growth/sealing).
+
   float best = -1e30f; int bestA = -1;
   float phi[AI_NF];
   for (int d = 0; d < 6; d++) {
@@ -4189,7 +3807,6 @@ static int manhattan(const int8_t a[3], const int8_t b[3]) {
   return dx + dy + dz;
 }
 
-// ── esp32-ai LLM scorer ─────────────────────────────────────────────────────
 #if MCX_HAVE_LLM
 static void* llmPsramAlloc(size_t n) {
   if (n == 0) return NULL;
@@ -4197,8 +3814,7 @@ static void* llmPsramAlloc(size_t n) {
     void* p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (p) return p;
   }
-  // Only tiny buffers may fall back to internal RAM. Large model/scratch
-  // allocations can starve networking and trigger the watchdog on no-PSRAM boards.
+
   if (n <= 64u * 1024u) return heap_caps_malloc(n, MALLOC_CAP_8BIT);
   return NULL;
 }
@@ -4233,16 +3849,13 @@ static bool llmInit() {
 
   mcxWdtFeed();
   if ((!modelBase || !tokBase) && !psramFound()) {
-    // No PSRAM: llmPsramAlloc() already refuses model/scratch-sized
-    // allocations, so probing LittleFS here can only hang setup (mount
-    // scan on a wrong/blank partition) for assets that could never load.
+
     logf_("LLM", "no PSRAM + no embedded assets - learner only (LittleFS probe skipped)");
     llmCleanupFailedInit(); return false;
   }
   if ((!modelBase || !tokBase) && LittleFS.begin(false)) {
     mcxWdtFeed();
-    // Never format LittleFS automatically: that could erase model/tokenizer
-    // assets after a transient mount error. Mount failures degrade to learner-only mode.
+
     if (!modelBase) {
       File f = LittleFS.open(AI_MODEL_FS_PATH, "r");
       if (f) {
@@ -4309,13 +3922,13 @@ static bool llmInit() {
   int D = gModel.c.dim, L = gModel.c.n_layers, P = gModel.c.ple_dim;
   int F = gModel.c.ffn, S = gModel.c.seq_len, V = gModel.out_vocab;
   size_t floats =
-      (size_t)D +          /*x*/     (size_t)D +          /*h*/
-      (size_t)3 * D +      /*qkv*/   (size_t)D +          /*att*/
-      (size_t)F +          /*g1*/    (size_t)(F > P ? F : P) +   /*g2*/
-      (size_t)2 * L * P +  /*ple + tmpP*/
-      (size_t)(L * P > D ? L * P : D) +                   /*trow*/
-      (size_t)V +          /*logits*/(size_t)S +          /*scores*/
-      (size_t)2 * L * S * D;                              /*kcache + vcache*/
+      (size_t)D +                (size_t)D +
+      (size_t)3 * D +          (size_t)D +
+      (size_t)F +               (size_t)(F > P ? F : P) +
+      (size_t)2 * L * P +
+      (size_t)(L * P > D ? L * P : D) +
+      (size_t)V +           (size_t)S +
+      (size_t)2 * L * S * D;
   if (floats > SIZE_MAX / sizeof(float) || floats * sizeof(float) > 16u * 1024u * 1024u) {
     logf_("LLM", "scratch requirement exceeds ESP safety cap; learner-only mode");
     llmCleanupFailedInit(); return false;
@@ -4339,7 +3952,7 @@ static bool llmInit() {
   gScratch.logits = f; f += V;
   gScratch.scores = f; f += S;
   gScratch.kcache = f; f += (size_t)L * S * D;
-  gScratch.vcache = f;   /* L*S*D remain */
+  gScratch.vcache = f;
 
 #if AI_LLM_INT8
   if (psramFound()) {
@@ -4381,9 +3994,7 @@ static int llmScoreDirections() {
     llm_forward(&gModel, ids[p], p, &gScratch);
     if ((p & 3) == 0) esp_task_wdt_reset();
   }
-  // At this point logits are P(next token | prompt). Score each full direction
-  // tokenization by log-probability, not by reading logits AFTER feeding the
-  // same candidate token (the previous implementation scored the wrong token).
+
   float bestScore = -INFINITY;
   int bestDir = -1;
   uint32_t t0 = millis();
@@ -4405,8 +4016,7 @@ static int llmScoreDirections() {
     }
     score /= (float)cn;
     if (isfinite(score) && score > bestScore) { bestScore = score; bestDir = d; }
-    // Restore only the prompt KV state on the next candidate by replaying it.
-    // Replaying is cheap relative to a decode and prevents candidate contamination.
+
     for (int p = 0; p < promptN; ++p) { llm_forward(&gModel, ids[p], p, &gScratch); mcxWdtFeed(); }
   }
   logf_("LLM", "direction prior -> %s (mean logp %.3f, %lums)",
@@ -4414,8 +4024,8 @@ static int llmScoreDirections() {
         (unsigned long)(millis() - t0));
   return bestDir;
 }
-#endif  // MCX_HAVE_LLM
-// ======= WS PROTOCOL SENDING =======
+#endif
+
 static bool wsSend(const char* json, size_t len) {
   if (!json || len == 0 || len > MCX_MAX_JSON_BYTES || !gWsUp) return false;
   if (!mcxValidUtf8((const uint8_t*)json, len)) {
@@ -4463,10 +4073,6 @@ static void sendRegister() {
   logf_("REG", "register sent (ts=%lld bytes=%d)", (long long)ts, n);
 }
 
-// Keepalive while registered: refreshes the node's last_ping (miner
-// dropped after 60s idle) and maze updatedat (PoG eligibility). Any
-// authenticated message refreshes last_ping server-side, but during
-// idle stretches (maze wait, long PoW, resync) nothing else flows.
 static void sendUptimePing(uint32_t now) {
   char out[192];
   int n = snprintf(out, sizeof(out),
@@ -4475,8 +4081,6 @@ static void sendUptimePing(uint32_t now) {
   if (n > 0 && n < (int)sizeof(out) && wsSend(out, (size_t)n)) gLastPingMs = now;
 }
 
-// miner_drawing: tell the node this miner is drawing (generating) its
-// maze locally; node logs it, lottery eligibility unchanged.
 static void sendMinerDrawing(bool drawing, int size) {
   char out[320];
   int n = snprintf(out, sizeof(out),
@@ -4491,15 +4095,11 @@ static void pingTick(uint32_t now) {
   if ((now - gLastPingMs) >= UPTIME_PING_INTERVAL_MS) sendUptimePing(now);
 }
 
-// MCX balance: 1 MCX = 1,000,000 subunits. Formats "12.345678 MCX".
 static void formatMcx(int64_t sub, char* out, size_t n) {
   if (sub < 0) sub = 0;
   snprintf(out, n, "%lld.%06lld MCX", (long long)(sub / 1000000), (long long)(sub % 1000000));
 }
 
-// Ask the node for this wallet's live balance (WS "get_balance" ->
-// "balance"). Polled every BALANCE_POLL_MS while registered, so the serial
-// log always shows the real on-chain figure.
 static void sendBalanceRequest(uint32_t now) {
   if (!gWsUp || !gRegistered) return;
   char out[128];
@@ -4513,10 +4113,6 @@ static void balanceTick(uint32_t now) {
   if ((now - gLastBalanceMs) >= BALANCE_POLL_MS) sendBalanceRequest(now);
 }
 
-// MCXPOGMOVEV1 canonical auth — byte-identical to
-// PoGConsensus._move_auth_bytes (json.dumps sort_keys compact ASCII). The
-// transmitted direction is always one of six hard-coded ASCII tokens; no LLM
-// free-form text is ever copied into a node command.
 static bool sendMove(int dirIdx) {
   if (dirIdx < 0 || dirIdx >= 6 || !gWsUp || !gRegistered) return false;
   char auth[512];
@@ -4534,8 +4130,7 @@ static bool sendMove(int dirIdx) {
       "\"direction\":\"%s\",\"signature\":\"%s\",\"move_nonce\":%lld}",
       gMinerId, gPubHex, kDirName[dirIdx], sig, (long long)(gNonce + 1));
   if (n <= 0 || n >= (int)sizeof(out)) return false;
-  // The node accepts exactly these ASCII directions. Do not let a corrupted
-  // enum/index, non-ASCII byte, or format truncation become a strange wire value.
+
   bool directionKnown = false;
   for (int i = 0; i < 6; ++i) if (strcmp(kDirName[dirIdx], kDirName[i]) == 0) directionKnown = true;
   if (!directionKnown) return false;
@@ -4547,16 +4142,14 @@ static bool sendMove(int dirIdx) {
     }
   }
   if (!wsSend(out, (size_t)n)) return false;
-  // These are deliberately only the protocol's ASCII enum and counter—not the
-  // private key or signature. This makes a serial report of "????" traceable
-  // without dumping authentication material.
+
   logf_("TX", "maze_move queued direction=%s nonce=%lld bytes=%d",
         kDirName[dirIdx], (long long)(gNonce + 1), n);
   return true;
 }
 
 static void sendGetMazeState() {
-  if (gAwait == AWAIT_MAZE_STATE) return;  // one outstanding request only
+  if (gAwait == AWAIT_MAZE_STATE) return;
   char out[384];
   int n = snprintf(out, sizeof(out),
       "{\"type\":\"get_maze_state\",\"miner_id\":\"%s\",\"maze_id\":\"%s\"}",
@@ -4568,8 +4161,7 @@ static void sendGetMazeState() {
 
 static void requestResync(const char* why) {
   if (gAwait == AWAIT_MAZE_STATE) return;
-  // Hammer guard (run-1 bug #9: resyncs 2-7 ms apart tripped the node's
-  // rate limiter): at most one get_maze_state per RESYNC_MIN_INTERVAL_MS.
+
   uint32_t now = millis();
   if (gLastResyncMs != 0 && (now - gLastResyncMs) < RESYNC_MIN_INTERVAL_MS) return;
   gLastResyncMs = now;
@@ -4591,14 +4183,6 @@ static void sendWallSolve() {
   gAwaitStartMs = millis();
 }
 
-// Single reconnect mechanism: ordinary TCP/handshake failures are retried
-// by the WebSockets client library itself (setReconnectInterval in setup).
-// doReconnect() only resets APPLICATION state and drops the socket via
-// disconnect(); the library then redials after its interval. It must NEVER
-// call begin(): begin() zeroes the library's _lastConnectionFail timestamp,
-// so with a long interval every begin() re-arms the full wait and the client
-// never dials TCP (the observed never-CONNECTED stall). begin() runs exactly
-// once in wsEnsureBegun().
 static void doReconnect(const char* why) {
   logf_("WS", "reconnect (%s): app state reset, library retry owns redial", why);
   gWsUp = false;
@@ -4628,8 +4212,6 @@ static void pickConfiguredNode() {
   gNodePort = MCX_NODE_PORT;
 }
 
-// Begin the WS client on the current gNodeHost/gNodePort. Called once;
-// begin() re-arms the library's reconnect timer, which owns redial.
 static void wsBeginCurrent() {
   IPAddress ip;
   mcxWdtFeed();
@@ -4647,11 +4229,6 @@ static void wsBeginCurrent() {
   if (gPhase != PH_CHALLENGE) gPhase = PH_REGISTER;
 }
 
-// Called when WiFi is up. Begins the client once on the configured
-// node (MCX_NODE_HOST, seed IP by default); the library's own redial
-// owns reconnects. NTP must NOT delay this: it never gated the TCP
-// client, and it no longer gates REGISTER either — a dead NTP path can
-// never leave the client permanently uninitialized.
 static void wsEnsureBegun() {
   if (gWsBegun) return;
   if (WiFi.status() != WL_CONNECTED) return;
@@ -4659,7 +4236,7 @@ static void wsEnsureBegun() {
   logf_("WS", "using configured node %s:%d", gNodeHost, (int)gNodePort);
   wsBeginCurrent();
 }
-// local patch (memory): incremental SHA-256 fed by OutBuf's sink, so the canonical text is never held whole.
+
 static void blkHashSink(void* ctx, const char* p, size_t n) {
   mcxWdtFeed();
   McxSha256Ctx* c = (McxSha256Ctx*)ctx;
@@ -4673,8 +4250,6 @@ static void blkHashFinish(McxSha256Ctx* c, uint8_t out[32]) {
   ((void)0);
 }
 
-// local patch (diagnostic): byte size of the object/array that starts at payload[v] ('{' or '['),
-// string-aware, brackets included. 0 if it is not closed inside the frame.
 static size_t frameContainerSize(const char* payload, size_t len, size_t v) {
   int depth = 0;
   bool inStr = false;
@@ -4692,9 +4267,6 @@ static size_t frameContainerSize(const char* payload, size_t len, size_t v) {
   return 0;
 }
 
-// local patch (diagnostic): list the object keys of a JSON frame with their byte offsets (first
-// occurrence of each name) and, for an object/array value, its size in brackets: key@offset[size].
-// Shows where the bytes of a big frame are.
 static void dumpFrameKeys(const char* tag, const char* payload, size_t len) {
   char line[240];
   size_t ln = 0;
@@ -4736,10 +4308,6 @@ static void dumpFrameKeys(const char* tag, const char* payload, size_t len) {
   if (ln) logf_(tag, "keys: %s", line);
 }
 
-// local patch (diagnostic): one allocation-free pass over a JSON frame. Counts objects, arrays,
-// strings (keys included) and other scalars, the depth, and "flat_array_bytes": bytes that sit in
-// arrays holding no object at any depth (outermost such arrays only). Those could be kept as a text
-// span instead of a node tree, so this is how much memory that idea would save.
 static void dumpFrameShape(const char* tag, const char* p, size_t n) {
   enum { MAXD = 24 };
   size_t start[MAXD], inner[MAXD];
@@ -4770,8 +4338,8 @@ static void dumpFrameShape(const char* tag, const char* p, size_t n) {
       if (d < 0) break;
       size_t span = i + 1 - start[d];
       bool arr = isArr[d];
-      size_t acct = inner[d];                       // bytes of flat arrays already counted inside
-      bool ho = hasObj[d] || !arr;                  // an object, or an array that holds one
+      size_t acct = inner[d];
+      bool ho = hasObj[d] || !arr;
       if (arr && !hasObj[d]) { flat += span - acct; acct = span; }
       d--;
       if (d >= 0) { inner[d] += acct; if (ho) hasObj[d] = true; }
@@ -4785,10 +4353,6 @@ static void dumpFrameShape(const char* tag, const char* p, size_t n) {
         (unsigned)flat, overflow ? " (nesting too deep, partial)" : "");
 }
 
-// ======= BLOCK SIGNING =======
-// Matches _embedded_sign_block(): inject producer_pub FIRST, hash = sha256 of
-// canonical JSON minus {hash, signature, pqc_signature, finalized}, then
-// signature = sign_bytes(priv, bytes.fromhex(hash)).
 struct BlkSend { bool ok = true; uint32_t startMs = 0; };
 static void blkWsSink(void* c, const char* p, size_t n) {
   BlkSend* b = (BlkSend*)c;
@@ -4811,10 +4375,6 @@ static void handleProduceBlock(const char* payload, size_t len) {
   dumpFrameKeys("BLK", payload, len);
   dumpFrameShape("BLK", payload, len);
 
-  // local patch (memory): the old code took three contiguous blocks sized from the frame
-  // (arena len*6+32 KiB, hash buffer len*2, output len) which a 20 KB block already could not get.
-  // Now: the output buffer first (heap least fragmented), the parse arena in 4 KB chunks, and the
-  // canonical text streamed straight into SHA-256. Same bytes hashed, same bytes sent.
   Arena arena;
   arena.base = NULL; arena.cap = 0; arena.used = 0;
   arena.grow = true;
@@ -4825,8 +4385,8 @@ static void handleProduceBlock(const char* payload, size_t len) {
     ~BlkCleanup() { arenaRelease(a); }
   } cleanup = { &arena };
   MjParser q; q.p = payload; q.end = payload + len; q.a = &arena; q.fail = false;
-  q.zc = true;   // strings without escapes stay in the receive buffer: the tree is ~40% smaller
-  q.lazyMin = 256; q.lazyMax = 16384;   // one maze update at a time instead of the whole block as a tree
+  q.zc = true;
+  q.lazyMin = 256; q.lazyMax = 16384;
   arena.reserve = 16u * 1024u;
   mcxWdtFeed();
   Mj* root = mjParseValue(&q);
@@ -4848,13 +4408,11 @@ static void handleProduceBlock(const char* payload, size_t len) {
     return;
   }
 
-  // 1) inject producer_pub (part of the hashed payload!)
   if (!mjObjAppend(block, &arena, "producer_pub", gPubHex)) {
     logf_("BLK", "inject producer_pub failed");
     return;
   }
 
-  // 2) hash = sha256(canonical(block minus excluded, sorted)), streamed
   McxSha256Ctx hc;
   blkHashStart(&hc);
   char hb[512];
@@ -4868,20 +4426,17 @@ static void handleProduceBlock(const char* payload, size_t len) {
   char hashHex[65];
   hexEncode(digest, 32, hashHex);
 
-  // 3) signature over the raw 32-byte hash
   char sig[129];
   mcxWdtFeed();
   if (!mcxSign(digest, 32, sig)) { logf_("BLK", "sign failed"); return; }
   mcxWdtFeed();
 
-  // 4) inject hash + signature, emit full block for transport
   if (!mjObjAppend(block, &arena, "hash", hashHex) ||
       !mjObjAppend(block, &arena, "signature", sig)) {
     logf_("BLK", "inject hash/sig failed");
     return;
   }
-  // local patch (memory): the signed block is never built in one buffer. Pass 1 only counts bytes and
-  // checks UTF-8 (the frame header needs the length); pass 2 writes the same bytes to the socket.
+
   char prefix[160];
   int pn = snprintf(prefix, sizeof(prefix),
       "{\"type\":\"block_signed\",\"miner_id\":\"%s\",\"block\":", gMinerId);
@@ -4912,7 +4467,6 @@ static void handleProduceBlock(const char* payload, size_t len) {
         (unsigned)ESP.getFreeHeap(), (unsigned)uxTaskGetStackHighWaterMark(NULL));
 }
 
-// local patch: prove at boot that the streamed hash equals the one-shot hash of the same canonical text
 static void blockHashSelfTest() {
   static const char sample[] =
       "{\"b\":[1,2.5,{\"z\":\"\\u00e9\\n\",\"a\":true}],\"a\":\"x\\\"y\",\"hash\":\"zzz\",\"c\":null,\"signature\":\"s\"}";
@@ -4945,11 +4499,6 @@ static void blockHashSelfTest() {
   logf_("BLK", "hash self-test %s canonical=%s", ok ? "OK" : "FAILED", blen ? buf : "?");
 }
 
-// ======= MESSAGE HANDLING =======
-// MCX81's sparse_to_dense() currently serializes maze cells as JSON booleans
-// (false=open, true=wall). Older/node variants may serialize these as integer
-// 0/1. Accept both wire representations, but reject strings, floats, null,
-// and numeric values outside the binary cell domain.
 static bool readMazeCellBit(JsonVariantConst cell, uint8_t* outBit) {
   if (!outBit) return false;
   if (cell.is<bool>()) {
@@ -4966,10 +4515,6 @@ static bool readMazeCellBit(JsonVariantConst cell, uint8_t* outBit) {
   return false;
 }
 
-// Ghost: the node sends "ghost":[x,y,z] (or null) on maze_init,
-// maze_move_ack, wall_hit and wall_hit_solved, and state["ghost"] on
-// maze_state (node.py: _ghost_tuple). Mirror the PC miner: only trust it
-// when the maze is bigger than 5 (no ghost exists at size <= 5).
 static bool readGhostCoord(JsonVariantConst v, int size, int8_t out[3]) {
   if (size <= 5 || size > MAX_MAZE_DIM) return false;
   JsonArrayConst a = v.as<JsonArrayConst>();
@@ -4996,20 +4541,15 @@ static void setGhostFrom(JsonVariantConst v, int size) {
 }
 
 static bool adoptMazeArr(JsonVariantConst arr, int size) {
-  // Validate before multiplying; a malformed peer-supplied size must not cause
-  // signed overflow in size*size*size before the bounds check.
+
   if (size <= 0 || size > MAX_MAZE_DIM) {
-    // Oversize (never undersize: node floor is 5): the chain outgrew this
-    // firmware's RAM budget. Wait loudly instead of reconnect-spinning —
-    // ghost shrink may bring it back into range, else raise MAX_MAZE_DIM
-    // (needs PSRAM-class RAM: ~10 bytes/cell) and reflash.
+
     gMazeTooBig = (size > MAX_MAZE_DIM);
     logf_("MAZE", "bad size %d (max %d)", size, MAX_MAZE_DIM);
     return false;
   }
   if (gStreamValid) {
-    // Streaming path (handleMessage): the maze array was already parsed
-    // straight into gStreamCells; the redacted document's "maze" is [].
+
     if (gStreamDim != size) {
       logf_("MAZE", "streamed maze dim=%d != size field %d", gStreamDim, size);
       clearStreamedMaze();
@@ -5028,12 +4568,12 @@ static bool adoptMazeArr(JsonVariantConst arr, int size) {
     clearStreamedMaze();
     return true;
   }
-  const int cells = size * size * size; // size is now bounded by MAX_MAZE_DIM
+  const int cells = size * size * size;
   if (arr.isNull()) {
     logf_("MAZE", "maze payload is not an array");
     return false;
   }
-  // Preflight the complete cube before mutating the active local maze.
+
   for (int z = 0; z < size; z++) {
     JsonArrayConst zl = arr[z].as<JsonArrayConst>();
     if (zl.isNull() || zl.size() != (size_t)size) {
@@ -5069,8 +4609,8 @@ static bool adoptMazeArr(JsonVariantConst arr, int size) {
     for (int y = 0; y < size; y++) {
       JsonArrayConst yl = zl[y].as<JsonArrayConst>();
       for (int x = 0; x < size; x++) {
-        uint8_t bit = 0; // preflight validated each cell above
-        if (!readMazeCellBit(yl[x], &bit)) return false; // defensive against document mutation
+        uint8_t bit = 0;
+        if (!readMazeCellBit(yl[x], &bit)) return false;
         gCells[cellIdx(x, y, z)] = bit;
       }
     }
@@ -5078,8 +4618,6 @@ static bool adoptMazeArr(JsonVariantConst arr, int size) {
   return true;
 }
 
-// Self-draw: generate maze locally from seed, verify root, adopt on match.
-// Returns false (caller falls back to node-sent maze) on any failure.
 static bool trySelfDrawMaze(int size, const char* seedHex, int densityPpm,
                             const char* mazeRoot, const char* where) {
   if (!seedHex || !*seedHex || !mazeRoot || strlen(mazeRoot) != 64) return false;
@@ -5132,8 +4670,6 @@ static bool trySelfDrawMaze(int size, const char* seedHex, int densityPpm,
   return true;
 }
 
-// Read a coordinate triple without narrowing or wrapping malformed JSON values
-// into int8_t. Maze dimensions are <= MAX_MAZE_DIM, so accepted values fit.
 static bool readMazeCoord(JsonArrayConst a, int size, int8_t out[3]) {
   if (a.isNull() || a.size() < 3 || size <= 0 || size > MAX_MAZE_DIM) return false;
   int tmp[3];
@@ -5147,7 +4683,6 @@ static bool readMazeCoord(JsonArrayConst a, int size, int8_t out[3]) {
   return true;
 }
 
-// Stable wait state for an oversized chain maze; reconnecting cannot fix the cap.
 static void waitForSupportedMaze(const char* source) {
   gHasMaze = false;
   gHasGhost = false;
@@ -5159,13 +4694,6 @@ static void waitForSupportedMaze(const char* source) {
         source ? source : "maze", MAX_MAZE_DIM);
 }
 
-// Apply a server wall delta to the local maze copy: sealed cells become
-// walls (1), opened cells become open (0). The node seals cells behind
-// the miner and opens others as it moves (maze_move_ack top-level
-// "sealed_walls" = full current set, state "sealed_walls"/"opened_walls"
-// = per-move deltas). Without these the local BFS view diverges from
-// the authoritative layout: it routes through sealed cells (wall-hit
-// penalties) or reports "no path" through opened ones.
 static void applyWallList(JsonVariantConst arr, uint8_t val, const char* what) {
   if (arr.isNull() || gDim <= 0 || !gCells) return;
   JsonArrayConst a = arr.as<JsonArrayConst>();
@@ -5182,13 +4710,7 @@ static void applyWallList(JsonVariantConst arr, uint8_t val, const char* what) {
       gCells[ci] = 1;
       if (gSealed) gSealed[ci] = 1;
     } else {
-      // "opened": the node only ever reports base walls here — its move
-      // validation maze never opens them (it only discards them from the
-      // sealed set, which they were never in). Opening gCells would plan
-      // routes through a wall the node rejects with wall_hit. So only
-      // clear the sealed mark; open the cell itself only if it was
-      // genuinely sealed (defensive: a truly un-sealed cell is open in
-      // the base maze).
+
       if (gSealed && gSealed[ci]) { gSealed[ci] = 0; gCells[ci] = 0; }
     }
     n++;
@@ -5196,9 +4718,6 @@ static void applyWallList(JsonVariantConst arr, uint8_t val, const char* what) {
   if (n) logf_("MAZE", "%s %d cells", what, n);
 }
 
-// Replace the tracked sealed set with the node's authoritative full set
-// (move-ack / wall_hit_solved top-level sealed_walls). The maze array
-// already carries these as walls; only the separate bitset is rebuilt.
 static void applySealedSetFull(JsonVariantConst arr) {
   clearSealedSet();
   applyWallList(arr, 1, "sealed");
@@ -5212,7 +4731,6 @@ static void resetRoundState(bool newMaze) {
   if (newMaze) gLlmNeedScore = true;
 }
 
-// local patch (diagnostic): print what the node really sent in start/goal when we reject it.
 static void diagDumpVal(const char* name, JsonVariantConst v) {
   char buf[96];
   OutBuf o = { buf, sizeof(buf) - 1, 0, false };
@@ -5235,14 +4753,13 @@ static void handleMazeInit(JsonDocument& doc) {
   int8_t nextCur[3], nextGoal[3];
   if (!readMazeCoord(doc["start"].as<JsonArrayConst>(), size, nextCur) ||
       !readMazeCoord(doc["goal"].as<JsonArrayConst>(), size, nextGoal)) {
-    diagDumpVal("maze_init.size", doc["size"]); diagDumpVal("maze_init.start", doc["start"]); diagDumpVal("maze_init.goal", doc["goal"]);   // local patch (diagnostic)
+    diagDumpVal("maze_init.size", doc["size"]); diagDumpVal("maze_init.start", doc["start"]); diagDumpVal("maze_init.goal", doc["goal"]);
     logf_("MAZE", "maze_init has invalid start/goal coordinates");
     doReconnect("invalid maze_init coordinates");
     return;
   }
-  // The node also bakes sealed walls into the maze array; applying the
-  // list again is idempotent belt-and-braces.
-  clearSealedSet();  // new maze: whatever was sealed is gone
+
+  clearSealedSet();
   applyWallList(doc["sealed_walls"].as<JsonVariantConst>(), 1, "sealed");
   setGhostFrom(doc["ghost"], size);
   memcpy(gCur, nextCur, sizeof(gCur));
@@ -5290,11 +4807,7 @@ static void handleMazeState(JsonDocument& doc) {
   gPhase = PH_MINE;
   gAwait = AWAIT_NONE;
   gAwaitFails = 0;
-  // Do NOT reset gNoPathCount here: this maze_state is the SAME maze the
-  // resync asked about, so a no-path verdict survives the round trip
-  // (resetting it let the "no path (limit)" escape never fire). And do
-  // not clobber a pending no-path backoff in gNextMoveMs: resuming
-  // immediately after every resync is what spun the 2-7 ms loop.
+
   gHasPrev = false;
   if ((int32_t)(gNextMoveMs - millis()) < 0) gNextMoveMs = millis();
   logf_("SYNC", "resynced pos=(%d,%d,%d) goal=(%d,%d,%d) nonce=%lld growth=%lld",
@@ -5303,7 +4816,7 @@ static void handleMazeState(JsonDocument& doc) {
 }
 
 static void handleMoveAck(JsonDocument& doc) {
-  // The node echoes authoritative counters on both success and rejection.
+
   if (!doc["movenonce"].isNull()) gNonce = doc["movenonce"].as<int64_t>();
   if (!doc["growthcount"].isNull()) gGrowth = doc["growthcount"].as<int64_t>();
   setGhostFrom(doc["ghost"], gDim);
@@ -5322,10 +4835,7 @@ static void handleMoveAck(JsonDocument& doc) {
     const bool hasNewMaze = !doc["maze"].isNull() || gStreamValid || !doc["seed_hex"].isNull();
 
     if (hasNewMaze) {
-      // Goal catches and ghost catches both replace the maze. Adopt the NEW
-      // maze before validating its coordinates or computing features; the
-      // state.position in a caught ack may describe the old maze and must not
-      // be validated against the new maze dimensions.
+
       const int size = doc["size"] | 0;
       bool selfDrawn = trySelfDrawMaze(size, doc["seed_hex"] | (const char*)"",
           doc["density_ppm"] | 500000, doc["maze_root"] | (const char*)"", "catch");
@@ -5346,13 +4856,10 @@ static void handleMoveAck(JsonDocument& doc) {
       memcpy(gGoal, nextGoal, sizeof(gGoal));
       if (!doc["movenonce"].isNull()) gNonce = doc["movenonce"].as<int64_t>();
       if (!doc["growthcount"].isNull()) gGrowth = doc["growthcount"].as<int64_t>();
-      clearSealedSet();  // new maze: whatever was sealed is gone
+      clearSealedSet();
       applyWallList(doc["sealed_walls"].as<JsonVariantConst>(), 1, "sealed");
-      setGhostFrom(doc["ghost"], size);  // re-read against the NEW maze dim
+      setGhostFrom(doc["ghost"], size);
 
-      // Learn from the previous maze using a terminal transition: never
-      // bootstrap Q-values from the newly spawned maze. A goal capture is
-      // distinct from a ghost capture (only goal capture includes state.newsize).
       int open[6];
       computeOpen(open);
       const float reward = goalCaught ? AI_R_GOAL : (caught ? AI_R_GHOST : 0.0f);
@@ -5369,8 +4876,6 @@ static void handleMoveAck(JsonDocument& doc) {
       return;
     }
 
-    // No maze replacement: all supplied coordinates belong to the active
-    // maze. Validate before narrowing JSON integers to int8_t.
     if (!st.isNull() && !st["position"].isNull()) {
       int8_t nextCur[3];
       if (!readMazeCoord(st["position"].as<JsonArrayConst>(), gDim, nextCur)) {
@@ -5390,9 +4895,6 @@ static void handleMoveAck(JsonDocument& doc) {
       memcpy(gGoal, nextGoal, sizeof(gGoal));
     }
 
-    // The top-level list is the authoritative sealed-wall set for this maze;
-    // state-level lists are per-move deltas. Apply them before computing the
-    // next-state features used by the learner.
     applySealedSetFull(doc["sealed_walls"].as<JsonVariantConst>());
     if (!st.isNull()) {
       applyWallList(st["sealed_walls"].as<JsonVariantConst>(), 1, "sealed");
@@ -5404,9 +4906,7 @@ static void handleMoveAck(JsonDocument& doc) {
     float reward = 0.0f;
     bool terminal = false;
     if (caught) {
-      // Defensive fallback: normal server replies for a ghost catch include a
-      // replacement maze. If that payload is missing, do not bootstrap across
-      // the reset; request full state below.
+
       reward = AI_R_GHOST;
       terminal = true;
     } else if (goalMoved) {
@@ -5429,8 +4929,7 @@ static void handleMoveAck(JsonDocument& doc) {
       gNextMoveMs = millis() + 1000;
       return;
     }
-    // Rejections without a position leave the local maze state untrusted.
-    // Fetch authoritative state instead of repeating a move from stale coords.
+
     if (st.isNull() || st["position"].isNull()) {
       gHasPrev = false;
       logf_("MOVE", "rejected: %s; syncing authoritative maze state",
@@ -5484,14 +4983,10 @@ static void handleMoveAck(JsonDocument& doc) {
 }
 
 static void handleWallHit(JsonDocument& doc) {
-  // reply to our move: a wall PoW challenge is pending server-side.
+
   gAwait = AWAIT_NONE;
   gAwaitFails = 0;
-  // Do NOT adopt movenonce here: the wall-hit reply carries the ATTEMPTED
-  // nonce (node.py R27 comment), not the un-incremented row nonce, so
-  // adopting it puts this miner one ahead (the PC miner explicitly skips
-  // it for the same reason). gNonce stays at the last accepted move nonce;
-  // the authoritative nonce arrives with wall_hit_solved / the next state.
+
   if (!doc["growthcount"].isNull()) gGrowth = doc["growthcount"].as<int64_t>();
   setGhostFrom(doc["ghost"], doc["size"] | gDim);
 
@@ -5503,13 +4998,12 @@ static void handleWallHit(JsonDocument& doc) {
     doReconnect("oversized PoW seed");
     return;
   }
-  // Repeat of the challenge we're already solving (e.g. stale in-flight
-  // move answered while _pending_pow was set): keep our nonce progress.
+
   if (gPowPending && strcmp(gPowSeed, seed) == 0) {
     if (diff == gPowDiff) { gAwaitFails = 0; return; }
     if (diff < 1) diff = 1;
     if (diff > 64) diff = 64;
-    gPowDiff = diff;   // same seed, retargeted difficulty: keep progress
+    gPowDiff = diff;
     gAwaitFails = 0;
     return;
   }
@@ -5544,10 +5038,7 @@ static void handleWallSolved(JsonDocument& doc) {
   stepLedToggle();
   bool caught = doc["caught"] | false;
   logf_("POW", "solved OK%s", caught ? " (ghost caught us)" : "");
-  // The accepted reply already carries the authoritative post-solve
-  // state (position/goal/size/maze, sealed walls baked in) — adopt it
-  // directly and skip a full get_maze_state round trip. Fall back to
-  // resync if the reply is incomplete.
+
   JsonVariantConst arr = doc["maze"].as<JsonVariantConst>();
   JsonArrayConst pos = doc["position"].as<JsonArrayConst>();
   JsonArrayConst go = doc["goal"].as<JsonArrayConst>();
@@ -5578,17 +5069,6 @@ static void handleWallSolved(JsonDocument& doc) {
   }
 }
 
-// ======= STREAMING MAZE PARSER (fix 1) =======
-// Why: JsonDocument::_parse() mallocs len*24+32768 for the generic arena.
-// A maze is dim^3 JSON booleans, so a dim-16 maze_init is ~25 KiB of JSON
-// but needs a ~638 KiB arena — more than the ESP32's whole SRAM — and the
-// miner then drops the maze and never mines again once the maze grows past
-// ~dim 8-10. The maze is the only huge field in these messages, so parse
-// just that array with a dedicated streaming parser that writes 1 byte per
-// cell straight into a malloc'd buffer (dim 16 = 4 KiB, dim 24 = 13.5 KiB),
-// then parse the REST of the message (with the maze array redacted to [])
-// through the normal generic parser. Maze data, algorithm and signing are
-// untouched; only the parsing path changes.
 struct MazeStream {
   const char* p;
   const char* end;
@@ -5635,12 +5115,7 @@ static int msParseArray(MazeStream* m, int depth) {
   int count = 0;
   for (;;) {
     if (depth >= 3) {
-      // Leaf cell: JSON boolean (node) or integer 0/1 (older variants).
-      // Anything else (string/float/null/other int) is rejected, same as
-      // readMazeCellBit() in the generic path.
-      // local patch: skip whitespace before the cell. The node sends "[false, true, ...]" with a
-      // space after each comma; without this the parser refused every maze not written compactly,
-      // so each goal-catch ack fell back to the generic parser and ran out of memory from dim ~15.
+
       msSkipWs(m);
       uint8_t cellBit = 0;
       if ((size_t)(m->end - m->p) >= 4 && memcmp(m->p, "true", 4) == 0) {
@@ -5679,11 +5154,6 @@ static int msParseArray(MazeStream* m, int depth) {
   return count;
 }
 
-// Parse the maze array span [s, s+n) into a fresh malloc'd cell buffer.
-// Returns true on success (*outCells owned by the caller, *outDim = cube
-// dim). On structural overflow past MAX_MAZE_DIM sets *outTooBig (the
-// caller still redacts + parses the rest so the size field reaches the
-// oversize wait path in the handlers).
 static bool streamParseMaze(const char* s, size_t n, uint8_t** outCells,
                             int* outDim, bool* outTooBig) {
   if (!s || n == 0 || !outCells || !outDim || !outTooBig) return false;
@@ -5701,7 +5171,7 @@ static bool streamParseMaze(const char* s, size_t n, uint8_t** outCells,
     *outTooBig = m.tooBig;
     return false;
   }
-  // Cubic shape: every layer has dim rows, every row has dim cells.
+
   if (m.nLayers != dim || m.nRows != dim * dim ||
       m.len != (size_t)dim * dim * dim) {
     free(m.buf);
@@ -5716,12 +5186,8 @@ static bool streamParseMaze(const char* s, size_t n, uint8_t** outCells,
   return true;
 }
 
-// local patch: cut the maze span [st, en) down to "[]" INSIDE the receive buffer and return the new frame length.
-// A move ack at maze size 19 is ~52 KB (6859 cells) and the board's largest free block is ~43 KB, so the old
-// malloc(len+1) copy of the whole frame failed on every ack and the miner froze on one cell. Nothing is
-// allocated here; the bytes after the new length are left as they were (stale), a NUL is added when it fits.
 static size_t mazeRedactInPlace(char* buf, size_t len, size_t st, size_t en) {
-  if (!buf || st + 2 > en || en > len) return len;   // nothing to cut / inconsistent span: frame unchanged
+  if (!buf || st + 2 > en || en > len) return len;
   buf[st] = '[';
   buf[st + 1] = ']';
   size_t tail = len - en;
@@ -5731,15 +5197,11 @@ static size_t mazeRedactInPlace(char* buf, size_t len, size_t st, size_t en) {
   return nl;
 }
 
-// Sparse wire maze: {"open":[[x,y,z],...],"size":N} (maze_init/maze_state).
-// Stream-parse ints: triples of open coords, final int is size. Builds
-// all-walls cells then clears open cells. Fallback only; self-draw is
-// primary. Returns false on malformed/oversize (caller still redacts).
 static bool streamParseSparseMaze(const char* s, size_t n, uint8_t** outCells,
                                   int* outDim, bool* outTooBig) {
   if (!s || n == 0 || !outCells || !outDim || !outTooBig) return false;
   *outCells = NULL; *outDim = 0; *outTooBig = false;
-  // First pass: count ints and capture last (size).
+
   int count = 0; long last = -1;
   for (size_t i = 0; i < n; i++) {
     if ((s[i] >= '0' && s[i] <= '9') ||
@@ -5781,9 +5243,6 @@ static bool streamParseSparseMaze(const char* s, size_t n, uint8_t** outCells,
   return true;
 }
 
-// Find the "maze" key's array/object span in a JSON message. String-aware: only a
-// real object key matches, never the word inside a string value. Returns
-// true with [start,end) = the array including brackets.
 static bool findMazeSpan(const char* payload, size_t len,
                          size_t* outStart, size_t* outEnd) {
   size_t i = 0;
@@ -5832,9 +5291,6 @@ static bool findMazeSpan(const char* payload, size_t len,
   return false;
 }
 
-// local patch (diagnostics): log the start of a frame, control and non-ASCII bytes shown as '?'.
-// Used for messages the firmware does not act on (slash, block_*, unknown types) so the node's
-// own words reach the serial log. Never called for frames that can carry the private key.
 static void logFrameHead(const char* tag, const char* label, const char* payload, size_t len,
                          size_t maxc) {
   char head[241];
@@ -5870,7 +5326,6 @@ static void handleMessage(const char* payload, size_t len) {
     return;
   }
 
-  // produce_block needs byte-exact canonical JSON -> custom parser
   static const char kProduce[] = "\"produce_block\"";
   if (len >= sizeof(kProduce)) {
     for (size_t i = 0; i + sizeof(kProduce) - 1 <= len; i++) {
@@ -5881,20 +5336,10 @@ static void handleMessage(const char* payload, size_t len) {
     }
   }
 
-  // Streaming maze path (fix 1): if this message carries a "maze" array,
-  // parse that array straight into a 1-byte-per-cell buffer and redact it
-  // to [] before the generic parse, so the generic arena only ever sees
-  // the small remainder. Falls back to the plain generic parse when the
-  // message has no maze array or the maze is malformed; an oversize maze
-  // (dim > MAX_MAZE_DIM) still redacts so the size field reaches the
-  // oversize wait path in the handlers.
   JsonDocument doc;
   DeserializationError err;
   char* redacted = NULL;
-  // local patch (use-after-free fix): the parsed JSON keeps NUMBER values as pointers into the
-  // text it was parsed from, so the redacted copy must live until handleMessage returns.
-  // Upstream freed it right after parsing, and the self-drawn maze path's allocations then
-  // overwrote it before start/goal were read ("invalid start/goal coordinates").
+
   struct RedactedGuard {
     char** p;
     explicit RedactedGuard(char** pp) : p(pp) {}
@@ -5918,13 +5363,11 @@ static void handleMessage(const char* payload, size_t len) {
         gStreamDim = dim;
         gStreamValid = true;
       }
-      // local patch: redact in place (no 52 KB copy). The receive buffer is the WebSockets library's own writable
-      // heap buffer, valid until this callback returns; afterwards it is only read by the diagnostics (frame head).
+
       len = mazeRedactInPlace(const_cast<char*>(payload), len, mazeStart, mazeEnd);
       err = deserializeJson(doc, payload, len);
     } else {
-      // local patch (diagnostic): the maze array was found but the streaming reader refused it,
-      // so the whole frame goes to the generic parser (which runs out of memory on a big maze).
+
       logf_("RX", "maze stream parse REFUSED (span=%u sparse=%d tooBig=%d) -> full parse",
             (unsigned)(mazeEnd - mazeStart), (int)sparseObj, (int)tooBig);
       logFrameHead("RX", "maze head", payload + mazeStart, mazeEnd - mazeStart, 200);
@@ -5937,7 +5380,7 @@ static void handleMessage(const char* payload, size_t len) {
     clearStreamedMaze();
     logf_("RX", "JSON error: %s (len=%u); check the installed WebSockets library frame limit",
           err.c_str(), (unsigned)len);
-    {   // local patch (diagnostic): which message was it?
+    {
       char head[97];
       size_t hn = len < 96 ? len : 96;
       for (size_t i = 0; i < hn; i++) head[i] = (payload[i] >= 32 && payload[i] < 127) ? payload[i] : '.';
@@ -5998,7 +5441,7 @@ static void handleMessage(const char* payload, size_t len) {
     gChalCounter = 0;
     gChalStartMs = millis();
     gChalNextLogPct = 25;
-    gRegisterSentMs = 0;  // challenge has its own 55 s timer; register timer must not kill it
+    gRegisterSentMs = 0;
     if (gChalOuterInit) ((void)0);
     mcxSha256Init(&gChalOuter);
     gChalOuterInit = true;
@@ -6032,9 +5475,7 @@ static void handleMessage(const char* payload, size_t len) {
   } else if (strcmp(type, "wall_hit_solved") == 0) {
     handleWallSolved(doc);
   } else if (strcmp(type, "balance") == 0) {
-    // Reply to our get_balance poll — the live on-chain balance. (The node
-    // reports 0 in the "registered" message, so this poll is the real
-    // figure; it corrects itself within BALANCE_POLL_MS of registering.)
+
     if (!doc["error"].isNull()) {
       logf_("BAL", "balance request failed: %s", doc["error"] | "?");
     } else {
@@ -6044,8 +5485,7 @@ static void handleMessage(const char* payload, size_t len) {
       logf_("BAL", "balance = %s", balStr);
     }
   } else if (strcmp(type, "wallet_update") == 0) {
-    // Pushed balance update, if the node ever sends one: accept either
-    // field name, log only when the value actually changed.
+
     int64_t bal = -1;
     if (!doc["balance"].isNull()) bal = (int64_t)doc["balance"].as<int64_t>();
     else if (!doc["confirmed_balance"].isNull()) bal = (int64_t)doc["confirmed_balance"].as<int64_t>();
@@ -6056,13 +5496,11 @@ static void handleMessage(const char* payload, size_t len) {
       logf_("BAL", "balance = %s", balStr);
     }
   } else if (strcmp(type, "slash") == 0) {
-    // local patch: the node penalises a miner that was picked for a block and did not return it
-    // signed in time. Print what it says (reason / amount / height) instead of dropping it.
+
     logFrameHead("SLASH", "slash", payload, len, 230);
   } else if (strcmp(type, "block_height_update") == 0 ||
              strcmp(type, "block_accepted") == 0) {
-    // local patch: show the node's block bookkeeping (at most once a second) so the log has
-    // block heights and winners to line up with our own events.
+
     static uint32_t lastBlockLogMs = 0;
     uint32_t nowMs = millis();
     if (nowMs - lastBlockLogMs >= 1000 || lastBlockLogMs == 0) {
@@ -6070,12 +5508,12 @@ static void handleMessage(const char* payload, size_t len) {
       logFrameHead("BLOCK", type, payload, len, 200);
     }
   } else if (strcmp(type, "uptime_ping") == 0) {
-    // keepalive — ignore (frame time already recorded)
+
   } else {
     logf_("RX", "unhandled type '%s'", type);
     logFrameHead("RX", "unhandled head", payload, len, 200);
   }
-  clearStreamedMaze();  // consumed by adoptMazeArr, or dropped if unused
+  clearStreamedMaze();
 }
 
 static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
@@ -6087,12 +5525,7 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
       gLastFrameMs = millis();
       gMazeAskDone = false;
       logf_("WS", "connected to %s:%d", gNodeHost, (int)gNodePort);
-      // Wait briefly for NTP before the first register: registering with
-      // an unsynced clock gets "Invalid signature or banned" (the node
-      // checks timestamp +/-120 s first) and loops. The socket stays up
-      // while waiting; registerTick() sends once NTP syncs. After
-      // NTP_REGISTER_WAIT_MS (or NTP declared dead) register anyway so a
-      // blocked UDP 123 can never stall the miner forever.
+
       gRegisterSentMs = 0;
       if (!gNtpOk && !gNtpDead) {
         gRegisterDeferred = true;
@@ -6123,8 +5556,7 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
       gHasPrev = false;
       gMazeAskDone = false;
       gPhase = PH_WS;
-      // Transport detail, bounded: never %s a raw payload (not guaranteed
-      // NUL-terminated). Library redials automatically; no timer to arm.
+
       logf_("WS", "disconnected (wasUp=%d)", wasUp ? 1 : 0);
       break;
     }
@@ -6136,8 +5568,7 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
       gLastFrameMs = millis();
       break;
     case WStype_ERROR: {
-      // Length-delimited hex prefix: payload is NOT NUL-terminated, so %s
-      // would overread into adjacent memory (garbage/crash class).
+
       char ehex[65];
       size_t ecopy = (payload && len < 32) ? len : (payload ? 32 : 0);
       for (size_t i = 0; i < ecopy; i++) {
@@ -6153,7 +5584,7 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
       break;
   }
 }
-// ======= WATCHDOGS =======
+
 static void mcxWdtInit() {
 #if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
   esp_task_wdt_config_t cfg;
@@ -6162,9 +5593,9 @@ static void mcxWdtInit() {
   cfg.timeout_ms = WDT_TIMEOUT_S * 1000;
   if (esp_task_wdt_reconfigure(&cfg) != ESP_OK) esp_task_wdt_init(&cfg);
 #else
-  (void)esp_task_wdt_init(WDT_TIMEOUT_S, true);   // ignore "already inited"
+  (void)esp_task_wdt_init(WDT_TIMEOUT_S, true);
 #endif
-  esp_err_t e = esp_task_wdt_add(NULL);           // subscribe loopTask
+  esp_err_t e = esp_task_wdt_add(NULL);
   if (e != ESP_OK && e != ESP_ERR_INVALID_ARG)
     logf_("WDT", "add failed (%d)", (int)e);
   logf_("WDT", "task watchdog armed (%ds, panic->reboot)", WDT_TIMEOUT_S);
@@ -6174,16 +5605,16 @@ static void wifiWatchdog(uint32_t now) {
   if (WiFi.status() == WL_CONNECTED) {
     if (gWifiState != WIFI_UP) {
       logf_("WIFI", "connected, rssi=%d", (int)WiFi.RSSI());
-      if (gWsUp) doReconnect("wifi recovered");   // force clean re-register
+      if (gWsUp) doReconnect("wifi recovered");
     }
     gWifiState = WIFI_UP;
     gWifiBackoffMs = 0;
     gWifiRetryAtMs = 0;
     return;
   }
-  // not connected
+
   if (gWifiState == WIFI_UP) {
-    // link just dropped
+
     logf_("WIFI", "link lost");
     gWifiState = WIFI_ATTEMPT;
     gWifiAttemptMs = now;
@@ -6212,7 +5643,7 @@ static void wifiWatchdog(uint32_t now) {
     }
     return;
   }
-  // WIFI_BACKOFF
+
   if (DUE(gWifiRetryAtMs)) {
     gWifiState = WIFI_ATTEMPT;
     gWifiAttemptMs = now;
@@ -6225,31 +5656,24 @@ static void wifiWatchdog(uint32_t now) {
 }
 
 static void wsWatchdog(uint32_t now) {
-  // silence: no frames (incl. pings) for too long
+
   if (gWsUp && gRegistered && (now - gLastFrameMs) > WS_SILENCE_TIMEOUT_MS) {
     doReconnect("silence timeout");
     return;
   }
-  // Challenge stall: its own timer from challenge receipt. The node
-  // expires the challenge after 60 s, so give up at 55 s and retry clean
-  // instead of sending a stale commitment. Crucially this is separate
-  // from the register timer: 8 MiB of software SHA in Wokwi takes ~35 s,
-  // which used to trip the 35 s register timeout mid-computation.
+
   if (gWsUp && gChalPending && gChalStartMs != 0 &&
       (now - gChalStartMs) > CHALLENGE_TIMEOUT_MS) {
     doReconnect("challenge deadline");
     return;
   }
-  // register stall (not while computing the challenge, not while
-  // deferred waiting for NTP)
+
   if (gWsUp && !gRegistered && !gChalPending && gRegisterSentMs != 0 &&
       (now - gRegisterSentMs) > REGISTER_TIMEOUT_MS) {
     doReconnect("register timeout");
     return;
   }
-  // waiting for first maze: ask explicitly once, then reconnect —
-  // unless the maze is known-oversize (adoptMazeArr said so): then idle
-  // loudly until shrink brings it back instead of spinning reconnects.
+
   if (gWsUp && gRegistered && gPhase == PH_WAIT_MAZE && !gHasMaze &&
       (now - gConnectedMs) > MAZE_WAIT_TIMEOUT_MS) {
     if (gMazeTooBig) {
@@ -6262,23 +5686,19 @@ static void wsWatchdog(uint32_t now) {
         sendGetMazeState();
         gConnectedMs = now;
       }
-      // Keep falling through so an outstanding maze-state request reaches the
-      // normal await timeout; never hammer the node while a request is pending.
+
     } else {
       if (!gMazeAskDone) {
         gMazeAskDone = true;
         sendGetMazeState();
-        gConnectedMs = now;               // second window for the reply
+        gConnectedMs = now;
         return;
       }
       doReconnect("no maze_init");
       return;
     }
   }
-  // Reconnects are owned by the library (setReconnectInterval). This branch
-  // must NEVER call begin() again (see doReconnect). It only guarantees the
-  // one-time begin once WiFi is up, plus a rate-limited "still down" note so
-  // a silent stall is distinguishable from a quiet-but-working link.
+
   if (!gWsUp && WiFi.status() == WL_CONNECTED) {
     wsEnsureBegun();
     static uint32_t lastDownLog = 0;
@@ -6290,8 +5710,6 @@ static void wsWatchdog(uint32_t now) {
     }
   }
 
-
-  // awaiting-reply timeouts
   if (gAwait != AWAIT_NONE) {
     uint32_t timeout = MOVE_ACK_TIMEOUT_MS;
     if (gAwait == AWAIT_MAZE_STATE) timeout = MAZE_STATE_TIMEOUT_MS;
@@ -6338,11 +5756,7 @@ static void ntpWatchdog(uint32_t now) {
   }
   if (gNtpWaitStartMs == 0) gNtpWaitStartMs = now;
   if ((now - gNtpWaitStartMs) > NTP_MAX_WAIT_MS) {
-    // ISOLATED-LAN: no NTP reachable (offline LAN). Rebooting here used to
-    // loop forever; instead proceed WITHOUT time sync and say so loudly.
-    // Registration needs +/-120s-accurate time, so expect the node to
-    // reject registration until the clock is fixed — but transport,
-    // handshake and diagnostics below now work and show the real stage.
+
     if (!gNtpDead) {
       gNtpDead = true;
       logf_("NTP", "no sync after %lums - proceeding WITHOUT time sync "
@@ -6351,8 +5765,7 @@ static void ntpWatchdog(uint32_t now) {
     }
   }
 }
-// Send the deferred register once the clock is valid (or the wait cap
-// expires / NTP is declared dead, so blocked UDP 123 cannot stall us).
+
 static void registerTick(uint32_t now) {
   if (!gWsUp || gRegistered || !gRegisterDeferred) return;
   if (gNtpOk || gNtpDead ||
@@ -6365,14 +5778,11 @@ static void registerTick(uint32_t now) {
   }
 }
 
-// ======= DEFERRED HEAVY WORK (time-sliced) =======
 static void challengeTick() {
   if (!gChalPending || !gChalOuterInit) return;
   uint32_t t0 = millis();
   if (gChalMemSize % 64 == 0) {
-    // Fast exact path (see mcxSha256ChallengePair). Long slice: the old
-    // 8 ms slice + loop overhead wasted ~20% of an already slow emulated
-    // CPU and pushed 8 MiB past the register timeout.
+
     while (gChalProduced < gChalMemSize) {
 #if MCX_HW_SHA256
       if (gChalHw) {
@@ -6384,8 +5794,7 @@ static void challengeTick() {
           mcxSha256CompressFast8(gChalOuter.h, w);
           gChalOuter.len += 64;
         } else {
-          // HW failed mid-challenge: outer state is untouched for
-          // this pair, so redo it in software and stay software.
+
           gChalHw = false;
           mcxChalHwRelease();
           logf_("CHAL", "HW SHA failed at %u/%u bytes - software fallback",
@@ -6453,7 +5862,7 @@ static void challengeTick() {
       doReconnect("challenge response TX failed");
       return;
     }
-    gRegisterSentMs = millis();   // reuse register timer for the reply window
+    gRegisterSentMs = millis();
     gPhase = PH_REGISTER;
     logf_("CHAL", "commitment response queued (%u bytes hashed in %lums)", (unsigned)gChalMemSize, (unsigned long)(millis() - gChalStartMs));
   }
@@ -6468,7 +5877,7 @@ static void powTick() {
     requestResync("pow timeout");
     return;
   }
-  // top `gPowDiff` bits of sha256(seed || decimal(nonce)) must be zero
+
   char seedN[176];
   int seedLen = snprintf(seedN, sizeof(seedN), "%s", gPowSeed);
   uint32_t t0 = now;
@@ -6476,14 +5885,14 @@ static void powTick() {
     char tail[24];
     int tn = snprintf(tail, sizeof(tail), "%llu", (unsigned long long)gPowNonce);
     uint8_t digest[32];
-    // sha256(seed || nonce) computed in two updates
+
     McxSha256Ctx c;
     mcxSha256Init(&c);
     mcxSha256Update(&c, (const uint8_t*)seedN, (size_t)seedLen);
     mcxSha256Update(&c, (const uint8_t*)tail, (size_t)tn);
     mcxSha256Final(&c, digest);
     ((void)0);
-    // check top `diff` bits zero
+
     int fullBytes = gPowDiff / 8;
     int remBits = gPowDiff % 8;
     bool ok = true;
@@ -6500,12 +5909,10 @@ static void powTick() {
     sendWallSolve();
   }
 }
-// ======= MINING TICK =======
+
 static void miningTick(uint32_t now) {
   if (gPhase != PH_MINE || !gHasMaze || gAwait != AWAIT_NONE) return;
-  // A wall-hit PoW is being solved: the node rejects ALL moves with a
-  // repeat wall_hit while _pending_pow is set, so sending would only
-  // reset our PoW nonce counter (livelock). Wait for wall_hit_solved.
+
   if (gPowPending) return;
 
 #if MCX_HAVE_LLM
@@ -6518,12 +5925,12 @@ static void miningTick(uint32_t now) {
 
   if ((int32_t)(now - gNextMoveMs) < 0) return;
 
-  clearBfsModes();  // a stale fallback flag must never leak into this tick
+  clearBfsModes();
   int nextCell[3];
   mcxWdtFeed();
   int rc = bfsFirstStep(gCur, gGoal, nextCell);
   mcxWdtFeed();
-  int bfsMode = 0;  // 0 normal, 1 ignore ghost, 2 ignore sealed, 3 ignore both
+  int bfsMode = 0;
   if (rc < 0 && gHasGhost) {
     gBfsIgnoreGhost = true;
     rc = bfsFirstStep(gCur, gGoal, nextCell);
@@ -6542,14 +5949,7 @@ static void miningTick(uint32_t now) {
     }
   }
   if (rc < 0) {
-    // No path even ignoring the ghost and reported-sealed cells: the
-    // node's own maze is disconnected for this miner (run-1 root cause:
-    // the node sealed the only bridge after checking the path on the
-    // mutated maze, not the base maze). Do NOT reconnect-spin — a new
-    // connection gets the same maze. Stay registered (the lottery is
-    // size-based, blocks still come) and slow-poll state so a maze
-    // change (e.g. a node restart clears the in-memory sealed set)
-    // resumes mining immediately.
+
     gNoPathCount++;
     if (gNoPathCount > NO_PATH_RESYNC_LIMIT) {
       logf_("MOVE", "no path (count=%d) even ignoring sealed cells - slow-polling state, staying registered", gNoPathCount);
@@ -6566,7 +5966,7 @@ static void miningTick(uint32_t now) {
     logf_("MOVE", "fallback BFS mode=%d (1=ignore ghost, 2=ignore sealed, 3=both)", bfsMode);
   }
   if (rc == 0) {
-    // local view says cur == goal — server state must advance us
+
     clearBfsModes();
     requestResync("cur == goal");
     gNextMoveMs = now + 2000;
@@ -6597,7 +5997,6 @@ static void miningTick(uint32_t now) {
     return;
   }
 
-  // remember learning context for the ack
   gPrevA = dir;
   aiFeatures(open, dir, gPrevPhi);
   gHasPrev = true;
@@ -6617,7 +6016,7 @@ static void miningTick(uint32_t now) {
         (double)gEps, (int)gLlmPref);
   clearBfsModes();
 }
-// ======= LOOP =======
+
 static void identitySelfPrint() {
   logf_("BOOT", "Munex ESP miner - chain=%d node=%s:%d", MCX_CHAIN_ID,
         MCX_NODE_HOST, MCX_NODE_PORT);
@@ -6625,9 +6024,6 @@ static void identitySelfPrint() {
         (unsigned)ESP.getFreePsram());
 }
 
-// Reset-reason name for the boot diagnostic (fix 8): tells a power
-// brownout (POWERON_RESET / BROWNOUT) apart from a watchdog panic or a
-// software restart on real hardware.
 static const char* resetReasonName(esp_reset_reason_t r) {
   switch (r) {
     case ESP_RST_UNKNOWN: return "UNKNOWN";
@@ -6645,8 +6041,6 @@ static const char* resetReasonName(esp_reset_reason_t r) {
   }
 }
 
-// local patch (stack): defines getArduinoLoopTaskStackSize(), overriding the core's weak 8 KB one.
-// Kept next to setup(): placed earlier, Arduino's prototype generator treats it as the first function.
 static volatile bool gSetupDone = false;
 static volatile const char* gSetupStage = "boot";
 static volatile uint32_t gSetupStageMs = 0;
@@ -6658,8 +6052,7 @@ void setup() {
   pinMode(MCX_STEP_LED_PIN, OUTPUT);
   digitalWrite(MCX_STEP_LED_PIN, LOW);
   Serial.begin(115200);
-  // Let the 3V3 rail settle after USB enumeration / flash reset before the
-  // RF calibration current spike in WiFi start.
+
   delay(1000);
   Serial.println();
   logf_("BOOT", "reset reason: %s", resetReasonName(esp_reset_reason()));
@@ -6673,24 +6066,6 @@ void setup() {
     while (true) { delay(1000); }
   }
 
-  // WIFI-MODE WEDGE FIX (2026-12-22 real board, psram=0): the old order
-  // derived identity (NVS), armed the task WDT, preallocated ~35KB of maze
-  // buffers and ran the hash self-test BEFORE WiFi, then called
-  // WiFi.persistent(false) + WiFi.mode(WIFI_STA). Board wedged inside
-  // mode() (stage wifi-mode, heap 152200, never reached begin/connecting).
-  // mode() bundles esp_wifi_init (NVS + buffers + wifi task),
-  // esp_wifi_set_storage(RAM) for persistent(false), netif creation,
-  // esp_wifi_set_mode, protocol checks and esp_wifi_start (PHY/RF
-  // calibration from NVS cal data). New order gives the WiFi driver first
-  // claim on a clean heap and uses the minimal proven Arduino sequence:
-  // erase only the PHY cal namespace (Espressif's documented remedy to
-  // force full calibration; miner key in NVS is untouched), then
-  // WiFi.begin() alone (implicit STA mode/start/connect). Identity, maze
-  // buffers and the rest run after WiFi start has returned. The worker
-  // task + loop() heartbeat/restart guard stay, so a wedge still names
-  // its stage instead of dying in TASK_WDT. Task WDT is armed on
-  // loopTask in loop() once setup completes (mcxWdtInit subscribes the
-  // calling task, so it must not run in the worker).
   gSetupStage = "wifi-phy-erase";
   gSetupStageMs = millis();
   if (xTaskCreatePinnedToCore(setupWorkerTask, "mcx-setup", 12288, (void*)1, 1,
@@ -6700,8 +6075,6 @@ void setup() {
   }
 }
 
-// Stage marker: printed BEFORE the blocking call (flushed), so the last
-// serial line always names the blocker on real hardware.
 static void setupStage(const char* name) {
   gSetupStage = name;
   gSetupStageMs = millis();
@@ -6710,7 +6083,7 @@ static void setupStage(const char* name) {
   Serial.flush();
 }
 
-static void setupWorkerTask(void* arg) {  // arg non-NULL = own task
+static void setupWorkerTask(void* arg) {
   setupStage("wifi-phy-erase");
 #if MCX_HAVE_PHY_ERASE
   {
@@ -6721,7 +6094,7 @@ static void setupWorkerTask(void* arg) {  // arg non-NULL = own task
   }
 #endif
   delay(100);
-  WiFi.setSleep(false);  // pre-start: only sets the ps flag for STA start
+  WiFi.setSleep(false);
   gWifiState = WIFI_ATTEMPT;
   gWifiAttemptMs = millis();
   setupStage("wifi-begin");
@@ -6729,9 +6102,8 @@ static void setupWorkerTask(void* arg) {  // arg non-NULL = own task
   logf_("WIFI", "connecting to %s ... (heap %u, largest %u)", WIFI_SSID,
         (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
   Serial.flush();
-  WiFi.setAutoReconnect(false);          // watchdog owns reconnection
-  // Cap TX power after start: calibration already ran, this lowers the
-  // transmit current spikes that brown out weak USB/regulator setups.
+  WiFi.setAutoReconnect(false);
+
   logf_("WIFI", "tx power cap 15dBm ok=%d", (int)WiFi.setTxPower(WIFI_POWER_15dBm));
 
   setupStage("ntp-config");
@@ -6769,21 +6141,19 @@ static void setupWorkerTask(void* arg) {  // arg non-NULL = own task
   gSetupDone = true;
   logf_("BOOT", "setup complete");
   Serial.flush();
-  if (arg) vTaskDelete(NULL);  // inline fallback must not delete loopTask
+  if (arg) vTaskDelete(NULL);
 }
 
 void loop() {
   static bool wdtArmed = false;
   if (gSetupDone && !wdtArmed) {
-    mcxWdtInit();  // subscribes loopTask (calling task)
+    mcxWdtInit();
     wdtArmed = true;
   }
   if (wdtArmed) esp_task_wdt_reset();
   uint32_t now = millis();
   if (!gSetupDone) {
-    // Setup worker still running (WiFi start / LLM init may block there).
-    // Feed the watchdog, heartbeat the stage, and restart cleanly if one
-    // stage is wedged >60s instead of dying silently in TASK_WDT.
+
     static uint32_t lastSetupLogMs = 0;
     uint32_t stageAge = now - gSetupStageMs;
     if (now - lastSetupLogMs >= 5000) {
@@ -6811,8 +6181,7 @@ void loop() {
   const uint32_t loopStartMs = now;
   const char* stage = "wifi";
   uint32_t stageStartMs = now;
-  // Slow-stage diagnostic: if one tick ever blocks again, the log names it
-  // instead of only showing TASK_WDT after reboot.
+
   auto stageDone = [&](const char* next) {
     uint32_t t = millis();
     if ((uint32_t)(t - stageStartMs) > 5000u)
@@ -6822,7 +6191,6 @@ void loop() {
     mcxWdtFeed();
   };
 
-  // phase progression: WiFi -> NTP -> WS (armed once per transition)
   if (gPhase == PH_WIFI && WiFi.status() == WL_CONNECTED) {
     gPhase = PH_NTP;
     logf_("PHASE", "wifi up -> waiting for NTP");
