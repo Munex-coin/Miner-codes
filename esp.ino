@@ -42,6 +42,9 @@
 //     maze) is NOT in this file — see report. Also: opened_walls no longer
 //     opens base walls in the local copy (the node never opens them).
 // ==================================================
+// No libraries to download: only the Arduino-ESP32 core itself (WiFi,
+// Preferences, LittleFS are bundled with the core). Crypto is in-file.
+// Works on Arduino-ESP32 3.3 and 4.0. Sketch folder: esp.ino only.
 // ======= Config for user — FILL THESE IN before flashing =======
 // WiFi: your network name and password. The ESP32 only does 2.4 GHz — a
 // 5 GHz network will NEVER connect. If your router merges both bands under
@@ -88,6 +91,9 @@
 #define WS_RECONNECT_MAX_MS           60000
 #define WS_SILENCE_TIMEOUT_MS         120000
 #define REGISTER_TIMEOUT_MS           35000
+#define CHALLENGE_TIMEOUT_MS          55000  // node expires challenge at 60 s; separate from register timer
+#define CHALLENGE_SLICE_MS               45  // use most of each loop slice during the memory challenge
+#define NTP_REGISTER_WAIT_MS          90000  // wait for a valid clock before first register (node allows +/-120 s)
 #define MOVE_ACK_TIMEOUT_MS           12000
 #define MAZE_STATE_TIMEOUT_MS         120000  // node cold maze gen takes up to 120 s
 #define RESYNC_MIN_INTERVAL_MS          2000   // at most one get_maze_state per 2 s (hammer guard)
@@ -146,6 +152,12 @@ struct McxConsensusRng;   // local patch: arduino-cli prototypes need these decl
 struct McxGenCtx;         // (upstream commit 9845938 forgot them)
 struct Utf8Stream;          // local patch: the Arduino prototype generator needs it before its definition
 struct BpeTokenizer;
+typedef uint32_t McxFe[8];   // secp256k1 limb array (crypto section below)
+struct McxPoint;
+struct McxSha256Ctx;
+struct uECC_Curve_t { int unused; };
+typedef const struct uECC_Curve_t* uECC_Curve;
+typedef int (*uECC_RNG_Function)(uint8_t* dest, unsigned size);
 // Forward declarations for the in-file shims (no third-party libraries).
 // WStype_t is a full definition here so the auto-generated prototype of
 // onWsEvent() — which takes a WStype_t — always sees it.
@@ -180,7 +192,7 @@ class WebSocketsClient;
 #include <WiFi.h>
 // No third-party libraries: WebSockets, JSON and secp256k1 are implemented
 // in this file (see the shims below) on top of the ESP32 Arduino core and
-// ESP-IDF (WiFiClient, mbedTLS). Nothing to download.
+// ESP-IDF (WiFiClient). Nothing to download.
 // Application-side JSON cap (receive limit enforced by the in-file WS client).
 #define MCX_MAX_JSON_BYTES (96u * 1024u)
 // NOTE (produce_block cap, measured, deliberately NOT raised): the block's
@@ -207,14 +219,9 @@ class WebSocketsClient;
 // ~4 KB of headroom for 4 KB of heap; the HB line prints the real minimum (stk=).
 #define MCX_LOOP_STACK_BYTES (12u * 1024u)
 static_assert(MCX_LOOP_STACK_BYTES >= 12288u, "loopTask stack too small for the maze_init path");
-#include <mbedtls/sha256.h>
-#include <mbedtls/base64.h>
-#include <mbedtls/version.h>
-#include <mbedtls/ecp.h>
-#include <mbedtls/ecdsa.h>
-#include <mbedtls/bignum.h>
-#include <mbedtls/entropy.h>
-#include <mbedtls/sha1.h>
+// No mbedtls includes: Arduino-ESP32 4.0 / Wokwi removed the legacy
+// mbedtls/* crypto headers. SHA-256/SHA-1/base64/secp256k1 are
+// implemented in-file below (see self-contained crypto section).
 #include <esp_heap_caps.h>
 // The task-watchdog API exists in both Arduino-ESP32 2.x and 3.x. Include its
 // header for both; only the configuration/reconfigure API is version-gated.
@@ -227,149 +234,728 @@ static_assert(MCX_LOOP_STACK_BYTES >= 12288u, "loopTask stack too small for the 
 #else
 #include <esp_system.h>
 #endif
-
-// ── micro-ecc shim (mbedTLS ECDSA, secp256k1) ─────────────────────────────
-// Drop-in replacement for the micro-ecc API this sketch uses, backed by the
-// mbedTLS that ships with ESP-IDF. No third-party library needed.
-// Semantics match micro-ecc: private key 32 bytes, public key 64 bytes
-// (X||Y, no 0x04 prefix), signature 64 bytes (r||s big-endian).
-// uECC_sign returns 1 on success, 0 on failure; uECC_verify returns nonzero
-// when the signature is valid. Only secp256k1 exists, so the curve argument
-// is accepted and ignored.
-#if !defined(MBEDTLS_ECP_C) || !defined(MBEDTLS_ECDSA_C)
-#error "mbedTLS ECP/ECDSA support is required (not enabled in this ESP-IDF config)"
-#endif
-#if !defined(MBEDTLS_ECP_DP_SECP256K1_ENABLED)
-#error "mbedTLS secp256k1 curve is not enabled in this ESP-IDF config"
+// Hardware SHA-256 (ESP32 classic parallel engine) for the memory
+// challenge inner hashes; see mcxHwSha256ChallengeInner below. Other
+// targets / cores without the header use the software path.
+#if defined(CONFIG_IDF_TARGET_ESP32) && __has_include(<sha/sha_parallel_engine.h>)
+#include <sha/sha_parallel_engine.h>
+#define MCX_HW_SHA256 1
+#else
+#define MCX_HW_SHA256 0
 #endif
 
-struct uECC_Curve_t { int unused; };
-typedef const struct uECC_Curve_t* uECC_Curve;
-typedef int (*uECC_RNG_Function)(uint8_t* dest, unsigned size);
+// ── Self-contained crypto (Wokwi / Arduino-ESP32 4.0 compatible) ───────────
+// Arduino-ESP32 4.0 (ESP-IDF 6.1, Mbed TLS 4.0) removed the legacy
+// mbedtls/* crypto headers and APIs this sketch used (sha256, sha1,
+// base64, ecp/ecdsa/bignum). Wokwi's Arduino builder tracks that core, so
+// the old file fails there with "mbedtls/sha256.h: No such file".
+// Everything needed is implemented here in-file instead: SHA-256, SHA-1,
+// base64, and secp256k1 ECDSA sign/verify/keygen behind the same uECC_*
+// API the rest of the sketch already calls. No third-party library, no
+// mbedtls, works on Arduino-ESP32 3.x and 4.x alike.
+// Semantics preserved: private key 32 bytes, public key 64 bytes (X||Y),
+// signature 64 bytes (r||s big-endian, low-s), uECC_sign/verify/make_key/
+// compute_public_key return 1/nonzero on success, 0 on failure.
 
-static const struct uECC_Curve_t kMcxSecp256k1Curve = { 0 };
-
-static inline uECC_Curve uECC_secp256k1(void) { return &kMcxSecp256k1Curve; }
-
-static uECC_RNG_Function gMcxUeccRngFn = NULL;
-
-static void uECC_set_rng(uECC_RNG_Function rng) { gMcxUeccRngFn = rng; }
-
-// RNG adapter for mbedTLS: uses the uECC RNG when set, else esp_random().
-static int mcxMbedtlsRng(void* /*p_rng*/, unsigned char* out, size_t len) {
-  if (gMcxUeccRngFn) {
-    if (len > 0xFFFFFFFFu) return MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
-    return gMcxUeccRngFn(out, (unsigned)len) ? 0 : MBEDTLS_ERR_ENTROPY_SOURCE_FAILED;
+// SHA-256
+struct McxSha256Ctx {
+  uint32_t h[8];
+  uint64_t len;
+  uint8_t buf[64];
+  size_t buflen;
+};
+static const uint32_t kMcxSha256K[64] = {
+  0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+  0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+  0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+  0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+  0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+  0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+  0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+  0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+};
+static inline uint32_t mcxRotr32(uint32_t x, int n) { return (x >> n) | (x << (32 - n)); }
+static void mcxSha256Compress(uint32_t h[8], const uint32_t wIn[16]) {
+  uint32_t w[64];
+  for (int i = 0; i < 16; i++) w[i] = wIn[i];
+  for (int i = 16; i < 64; i++) {
+    uint32_t s0 = mcxRotr32(w[i-15],7) ^ mcxRotr32(w[i-15],18) ^ (w[i-15] >> 3);
+    uint32_t s1 = mcxRotr32(w[i-2],17) ^ mcxRotr32(w[i-2],19) ^ (w[i-2] >> 10);
+    w[i] = w[i-16] + s0 + w[i-7] + s1;
   }
-  for (size_t i = 0; i < len; i++) out[i] = (uint8_t)(esp_random() & 0xFF);
+  uint32_t a=h[0],b=h[1],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7],cc=h[2];
+  for (int i = 0; i < 64; i++) {
+    uint32_t S1 = mcxRotr32(e,6) ^ mcxRotr32(e,11) ^ mcxRotr32(e,25);
+    uint32_t ch = (e & f) ^ (~e & g);
+    uint32_t t1 = hh + S1 + ch + kMcxSha256K[i] + w[i];
+    uint32_t S0 = mcxRotr32(a,2) ^ mcxRotr32(a,13) ^ mcxRotr32(a,22);
+    uint32_t mj = (a & b) ^ (a & cc) ^ (b & cc);
+    uint32_t t2 = S0 + mj;
+    hh=g; g=f; f=e; e=d+t1; d=cc; cc=b; b=a; a=t1+t2;
+  }
+  h[0]+=a; h[1]+=b; h[2]+=cc; h[3]+=d;
+  h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+}
+
+// Faster compression for the challenge outer hash: fused message
+// schedule + rounds unrolled by 8 (state rotation via macro args, no
+// per-round state moves, reduced ch/mj). Bit-exact vs
+// mcxSha256Compress (host equivalence-tested); ~1.4x fewer emulated
+// instructions, which is what Wokwi wall time tracks. The generic
+// path above stays for all other hashing.
+#define MCX_CHAL_RND(i,a,b,c,d,e,f,g,hh,sched) do { \
+  if (sched) { uint32_t x = w[(i)-15], y = w[(i)-2]; \
+    w[i] = w[(i)-16] + (mcxRotr32(x,7) ^ mcxRotr32(x,18) ^ (x >> 3)) \
+         + w[(i)-7] + (mcxRotr32(y,17) ^ mcxRotr32(y,19) ^ (y >> 10)); } \
+  uint32_t S1 = mcxRotr32(e,6) ^ mcxRotr32(e,11) ^ mcxRotr32(e,25); \
+  uint32_t ch = (g) ^ ((e) & ((f) ^ (g))); \
+  uint32_t t1 = (hh) + S1 + ch + kMcxSha256K[i] + w[i]; \
+  uint32_t S0 = mcxRotr32(a,2) ^ mcxRotr32(a,13) ^ mcxRotr32(a,22); \
+  uint32_t mj = ((a) & (b)) | (((a) | (b)) & (c)); \
+  (d) += t1; (hh) = t1 + S0 + mj; } while (0)
+#define MCX_CHAL_R8(i,sched) \
+  MCX_CHAL_RND(i+0,a,b,c,d,e,f,g,hh,sched); \
+  MCX_CHAL_RND(i+1,hh,a,b,c,d,e,f,g,sched); \
+  MCX_CHAL_RND(i+2,g,hh,a,b,c,d,e,f,sched); \
+  MCX_CHAL_RND(i+3,f,g,hh,a,b,c,d,e,sched); \
+  MCX_CHAL_RND(i+4,e,f,g,hh,a,b,c,d,sched); \
+  MCX_CHAL_RND(i+5,d,e,f,g,hh,a,b,c,sched); \
+  MCX_CHAL_RND(i+6,c,d,e,f,g,hh,a,b,sched); \
+  MCX_CHAL_RND(i+7,b,c,d,e,f,g,hh,a,sched)
+static void mcxSha256CompressFast8(uint32_t h[8], const uint32_t wIn[16]) {
+  uint32_t w[64];
+  for (int i = 0; i < 16; i++) w[i] = wIn[i];
+  uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],hh=h[7];
+  MCX_CHAL_R8(0,0); MCX_CHAL_R8(8,0);
+  for (int i = 16; i < 64; i += 8) { MCX_CHAL_R8(i,1); }
+  h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d;
+  h[4]+=e; h[5]+=f; h[6]+=g; h[7]+=hh;
+}
+#undef MCX_CHAL_R8
+#undef MCX_CHAL_RND
+
+// Hardware inner hash for the memory challenge (ESP32 classic).
+// Why not esp_sha()/PSA/esp_sha_block per inner: esp_sha() is
+// psa_hash_compute, and the PSA/driver path costs ~800+ emulated
+// instructions per one-block hash (dispatch, queue checks, critical
+// sections, a __bswapsi2 call per text word) -- in Wokwi that eats
+// most of the win. Driving SHA_TEXT/START/LOAD/BUSY directly (the
+// same register sequence sha_ll uses) is ~100 instructions.
+// Exclusion: esp_sha_try_lock_engine() held for the whole challenge
+// (also enables the peripheral clock); other SHA-256 users then fall
+// back to software in the driver. esp_sha_lock_memory_block() around
+// each inner protects the SHA_TEXT block shared with the SHA-1/384/
+// 512 engines on the other core. The outer hash stays software: the
+// classic engine has no state write-back, so inner and outer cannot
+// both stream on the one SHA-256 engine (whoever locks second falls
+// back to software in the driver). Inners are 2/3 of compressions.
+// Every challenge probe-verifies HW vs software for counter 0 first;
+// any mismatch/timeout falls back to the exact software path.
+static bool gMcxChalHwLocked = false;
+static void mcxChalHwRelease() {
+#if MCX_HW_SHA256
+  if (gMcxChalHwLocked) {
+    gMcxChalHwLocked = false;
+    esp_sha_unlock_engine(SHA2_256);
+  }
+#endif
+}
+#if MCX_HW_SHA256
+#define MCX_SHA_TEXT     ((volatile uint32_t*)0x3ff03000u)
+#define MCX_SHA256_START (*(volatile uint32_t*)0x3ff03090u)
+#define MCX_SHA256_LOAD  (*(volatile uint32_t*)0x3ff03098u)
+#define MCX_SHA256_BUSY  (*(volatile uint32_t*)0x3ff0309cu)
+static bool mcxHwShaWaitIdle() {
+  uint32_t spin = 0;
+  while (MCX_SHA256_BUSY) {
+    if (++spin > 200000u) return false;
+  }
+  return true;
+}
+// out = SHA256(seed32 || counter64be) as 8 state words. Caller holds
+// the engine lock. Register words are plain big-endian word values.
+static bool mcxHwSha256ChallengeInner(const uint32_t seedWords[8],
+                                      uint32_t counter, uint32_t out[8]) {
+  esp_sha_lock_memory_block();
+  bool ok = mcxHwShaWaitIdle();
+  if (ok) {
+    for (int i = 0; i < 8; i++) MCX_SHA_TEXT[i] = seedWords[i];
+    MCX_SHA_TEXT[8] = 0;
+    MCX_SHA_TEXT[9] = counter;
+    MCX_SHA_TEXT[10] = 0x80000000u;
+    MCX_SHA_TEXT[11] = 0; MCX_SHA_TEXT[12] = 0;
+    MCX_SHA_TEXT[13] = 0; MCX_SHA_TEXT[14] = 0;
+    MCX_SHA_TEXT[15] = 320u;
+    MCX_SHA256_START = 1;
+    ok = mcxHwShaWaitIdle();
+  }
+  if (ok) {
+    MCX_SHA256_LOAD = 1;
+    ok = mcxHwShaWaitIdle();
+  }
+  if (ok) {
+    for (int i = 0; i < 8; i++) {
+      uint32_t v = MCX_SHA_TEXT[i];
+      if (MCX_SHA_TEXT[i] != v) v = MCX_SHA_TEXT[i];  // DPORT read errata
+      out[i] = v;
+    }
+  }
+  esp_sha_unlock_memory_block();
+  return ok;
+}
+#endif
+static void mcxSha256Block(McxSha256Ctx* c, const uint8_t* p) {
+  uint32_t w[16];
+  for (int i = 0; i < 16; i++)
+    w[i] = ((uint32_t)p[i*4] << 24) | ((uint32_t)p[i*4+1] << 16) |
+           ((uint32_t)p[i*4+2] << 8) | (uint32_t)p[i*4+3];
+  mcxSha256Compress(c->h, w);
+}
+// Exact fast path for the memory challenge: inner = SHA256(seed32 ||
+// counter64be), a fixed 40-byte single block; two inners form one outer
+// block. Same bytes/commitment as the generic path, no padding/memcpy
+// overhead per hash (Wokwi's emulated CPU needs the headroom to finish
+// 8 MiB inside the node's 60 s challenge expiry).
+static void mcxSha256ChallengeInner(const uint32_t seedWords[8],
+                                    uint32_t counter, uint32_t out[8]) {
+  uint32_t w[16] = { seedWords[0], seedWords[1], seedWords[2], seedWords[3],
+                     seedWords[4], seedWords[5], seedWords[6], seedWords[7],
+                     0, counter, 0x80000000u, 0, 0, 0, 0, 320 };
+  out[0]=0x6a09e667u; out[1]=0xbb67ae85u; out[2]=0x3c6ef372u; out[3]=0xa54ff53au;
+  out[4]=0x510e527fu; out[5]=0x9b05688cu; out[6]=0x1f83d9abu; out[7]=0x5be0cd19u;
+  mcxSha256CompressFast8(out, w);
+}
+static void mcxSha256ChallengePair(McxSha256Ctx* outer,
+                                   const uint32_t seedWords[8],
+                                   uint32_t counter) {
+  uint32_t w[16];
+  mcxSha256ChallengeInner(seedWords, counter, w);
+  mcxSha256ChallengeInner(seedWords, counter + 1, w + 8);
+  mcxSha256CompressFast8(outer->h, w);
+  outer->len += 64;
+}
+// Probe + lock the HW engine for a challenge. True = HW inner path
+// verified against software for counter 0 and engine held locked.
+static bool mcxChalHwProbe(const uint32_t seedWords[8]) {
+#if MCX_HW_SHA256
+  mcxChalHwRelease();
+  if (!esp_sha_try_lock_engine(SHA2_256)) return false;
+  gMcxChalHwLocked = true;
+  uint32_t hw[8], sw[8];
+  bool ok = mcxHwSha256ChallengeInner(seedWords, 0, hw);
+  if (ok) {
+    mcxSha256ChallengeInner(seedWords, 0, sw);
+    ok = (memcmp(hw, sw, sizeof(hw)) == 0);
+  }
+  if (!ok) mcxChalHwRelease();
+  return ok;
+#else
+  (void)seedWords;
+  return false;
+#endif
+}
+static void mcxSha256Init(McxSha256Ctx* c) {
+  c->h[0]=0x6a09e667u; c->h[1]=0xbb67ae85u; c->h[2]=0x3c6ef372u; c->h[3]=0xa54ff53au;
+  c->h[4]=0x510e527fu; c->h[5]=0x9b05688cu; c->h[6]=0x1f83d9abu; c->h[7]=0x5be0cd19u;
+  c->len = 0; c->buflen = 0;
+}
+static void mcxSha256Update(McxSha256Ctx* c, const uint8_t* p, size_t n) {
+  if (!p || n == 0) return;
+  c->len += n;
+  while (n > 0) {
+    size_t take = 64 - c->buflen;
+    if (take > n) take = n;
+    memcpy(c->buf + c->buflen, p, take);
+    c->buflen += take; p += take; n -= take;
+    if (c->buflen == 64) { mcxSha256Block(c, c->buf); c->buflen = 0; }
+  }
+}
+static void mcxSha256Final(McxSha256Ctx* c, uint8_t out[32]) {
+  uint64_t bits = c->len * 8;
+  uint8_t pad = 0x80;
+  // Feed padding without touching c->len bookkeeping for the length field.
+  size_t savedBuflen = c->buflen;
+  (void)savedBuflen;
+  c->buf[c->buflen++] = pad;
+  if (c->buflen > 56) {
+    while (c->buflen < 64) c->buf[c->buflen++] = 0;
+    mcxSha256Block(c, c->buf);
+    c->buflen = 0;
+  }
+  while (c->buflen < 56) c->buf[c->buflen++] = 0;
+  for (int i = 7; i >= 0; i--) c->buf[c->buflen++] = (uint8_t)(bits >> (i * 8));
+  mcxSha256Block(c, c->buf);
+  for (int i = 0; i < 8; i++) {
+    out[i*4]   = (uint8_t)(c->h[i] >> 24);
+    out[i*4+1] = (uint8_t)(c->h[i] >> 16);
+    out[i*4+2] = (uint8_t)(c->h[i] >> 8);
+    out[i*4+3] = (uint8_t)(c->h[i]);
+  }
+  c->buflen = 0;
+}
+
+// SHA-1 (one-shot, WebSocket accept key only)
+static bool mcxSha1(const uint8_t* data, size_t len, uint8_t out[20]) {
+  if (!data && len) return false;
+  uint32_t h[5] = {0x67452301u,0xEFCDAB89u,0x98BADCFEu,0x10325476u,0xC3D2E1F0u};
+  uint64_t bits = (uint64_t)len * 8;
+  size_t total = ((len + 9 + 63) / 64) * 64;
+  for (size_t off = 0; off < total; off += 64) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++) {
+      uint32_t v = 0;
+      for (int j = 0; j < 4; j++) {
+        size_t idx = off + (size_t)i * 4 + (size_t)j;
+        uint8_t byte = 0;
+        if (idx < len) byte = data[idx];
+        else if (idx == len) byte = 0x80;
+        else if (idx >= total - 8) byte = (uint8_t)(bits >> ((total - 1 - idx) * 8));
+        v = (v << 8) | byte;
+      }
+      w[i] = v;
+    }
+    for (int i = 16; i < 80; i++) {
+      uint32_t v = w[i-3] ^ w[i-8] ^ w[i-14] ^ w[i-16];
+      w[i] = (v << 1) | (v >> 31);
+    }
+    uint32_t a=h[0],b=h[1],c=h[2],d=h[3],e=h[4];
+    for (int i = 0; i < 80; i++) {
+      uint32_t f, k;
+      if (i < 20)      { f = (b & c) | (~b & d);          k = 0x5A827999u; }
+      else if (i < 40) { f = b ^ c ^ d;                   k = 0x6ED9EBA1u; }
+      else if (i < 60) { f = (b & c) | (b & d) | (c & d); k = 0x8F1BBCDCu; }
+      else             { f = b ^ c ^ d;                   k = 0xCA62C1D6u; }
+      uint32_t t = ((a << 5) | (a >> 27)) + f + e + k + w[i];
+      e=d; d=c; c=(b<<30)|(b>>2); b=a; a=t;
+    }
+    h[0]+=a; h[1]+=b; h[2]+=c; h[3]+=d; h[4]+=e;
+  }
+  for (int i = 0; i < 5; i++) {
+    out[i*4]=(uint8_t)(h[i]>>24); out[i*4+1]=(uint8_t)(h[i]>>16);
+    out[i*4+2]=(uint8_t)(h[i]>>8); out[i*4+3]=(uint8_t)h[i];
+  }
+  return true;
+}
+
+// base64 (mbedtls-compatible call shape: 0 on success, *olen = length)
+static int mcxBase64Encode(unsigned char* dst, size_t dlen, size_t* olen,
+                           const unsigned char* src, size_t slen) {
+  static const char tbl[] =
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t need = ((slen + 2) / 3) * 4;
+  if (olen) *olen = need;
+  if (!dst || dlen < need) return -1;
+  size_t o = 0;
+  for (size_t i = 0; i < slen; i += 3) {
+    size_t rem = slen - i;
+    uint32_t v = (uint32_t)src[i] << 16;
+    if (rem > 1) v |= (uint32_t)src[i+1] << 8;
+    if (rem > 2) v |= (uint32_t)src[i+2];
+    dst[o++] = (unsigned char)tbl[(v >> 18) & 63];
+    dst[o++] = (unsigned char)tbl[(v >> 12) & 63];
+    dst[o++] = (unsigned char)(rem > 1 ? tbl[(v >> 6) & 63] : '=');
+    dst[o++] = (unsigned char)(rem > 2 ? tbl[v & 63] : '=');
+  }
+  return 0;
+}
+static int mcxBase64Val(unsigned char ch) {
+  if (ch >= 'A' && ch <= 'Z') return ch - 'A';
+  if (ch >= 'a' && ch <= 'z') return ch - 'a' + 26;
+  if (ch >= '0' && ch <= '9') return ch - '0' + 52;
+  if (ch == '+') return 62;
+  if (ch == '/') return 63;
+  return -1;
+}
+static int mcxBase64Decode(unsigned char* dst, size_t dlen, size_t* olen,
+                           const unsigned char* src, size_t slen) {
+  size_t o = 0;
+  int acc = 0, accBits = 0;
+  bool padSeen = false;
+  for (size_t i = 0; i < slen; i++) {
+    unsigned char ch = src[i];
+    if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+    if (ch == '=') { padSeen = true; continue; }
+    if (padSeen) return -1;
+    int v = mcxBase64Val(ch);
+    if (v < 0) return -1;
+    acc = (acc << 6) | v;
+    accBits += 6;
+    if (accBits >= 8) {
+      accBits -= 8;
+      if (o >= dlen) { if (olen) *olen = o; return -1; }
+      dst[o++] = (unsigned char)((acc >> accBits) & 0xFF);
+    }
+  }
+  if (olen) *olen = o;
   return 0;
 }
 
-static bool mcxEcpGroupLoad(mbedtls_ecp_group* grp) {
-  mbedtls_ecp_group_init(grp);
-  return mbedtls_ecp_group_load(grp, MBEDTLS_ECP_DP_SECP256K1) == 0;
+// ── secp256k1 (uECC-compatible API; typedefs at top of file) ──────────────
+static const struct uECC_Curve_t kMcxSecp256k1Curve = { 0 };
+static inline uECC_Curve uECC_secp256k1(void) { return &kMcxSecp256k1Curve; }
+static uECC_RNG_Function gMcxUeccRngFn = NULL;
+static void uECC_set_rng(uECC_RNG_Function rng) { gMcxUeccRngFn = rng; }
+static int uECC_sign(const uint8_t*, const uint8_t*, unsigned, uint8_t*, uECC_Curve);
+static int uECC_verify(const uint8_t*, const uint8_t*, unsigned, const uint8_t*, uECC_Curve);
+static int uECC_make_key(uint8_t*, uint8_t*, uECC_Curve);
+static int uECC_compute_public_key(const uint8_t*, uint8_t*, uECC_Curve);
+
+static bool mcxCryptoRandom(uint8_t* out, size_t len) {
+  if (gMcxUeccRngFn) {
+    if (len > 0xFFFFFFFFu) return false;
+    return gMcxUeccRngFn(out, (unsigned)len) != 0;
+  }
+  for (size_t i = 0; i < len; i += 4) {
+    uint32_t r = esp_random();
+    size_t take = len - i < 4 ? len - i : 4;
+    memcpy(out + i, &r, take);
+  }
+  return true;
+}
+
+// 256-bit little-endian limbs (McxFe typedef is at the top of the file
+// for Arduino's automatic prototype generation).
+static const McxFe kMcxP  = {0xFFFFFC2Fu,0xFFFFFFFEu,0xFFFFFFFFu,0xFFFFFFFFu,
+                              0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu};
+// p = 2^256 - 2^32 - 977 ; 2^256 mod p = 2^32 + 977
+static const McxFe kMcxCp = {0x000003D1u,0x00000001u,0,0,0,0,0,0};
+static const McxFe kMcxN  = {0xD0364141u,0xBFD25E8Cu,0xAF48A03Bu,0xBAAEDCE6u,
+                              0xFFFFFFFEu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu};
+// 2^256 mod n = 2^256 - n
+static const McxFe kMcxCn = {0x2FC9BEBFu,0x402DA173u,0x50B75FC4u,0x45512319u,
+                              0x00000001u,0,0,0};
+static const McxFe kMcxGx = {0x16F81798u,0x59F2815Bu,0x2DCE28D9u,0x029BFCDBU,
+                              0xCE870B07u,0x55A06295u,0xF9DCBBACu,0x79BE667Eu};
+static const McxFe kMcxGy = {0xFB10D4B8u,0x9C47D08Fu,0xA6855419u,0xFD17B448u,
+                              0x0E1108A8u,0x5DA4FBFCu,0x26A3C465u,0x483ADA77u};
+
+static void feCopy(McxFe r, const McxFe a) { memcpy(r, a, sizeof(McxFe)); }
+static bool feIsZero(const McxFe a) {
+  uint32_t v = 0; for (int i = 0; i < 8; i++) v |= a[i]; return v == 0;
+}
+static int feCmp(const McxFe a, const McxFe b) {
+  for (int i = 7; i >= 0; i--) {
+    if (a[i] != b[i]) return a[i] > b[i] ? 1 : -1;
+  }
+  return 0;
+}
+static void feFromBytes(McxFe r, const uint8_t* b) {
+  for (int i = 0; i < 8; i++) {
+    const uint8_t* p = b + (7 - i) * 4;
+    r[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+  }
+}
+static void feToBytes(const McxFe a, uint8_t* b) {
+  for (int i = 0; i < 8; i++) {
+    uint8_t* p = b + (7 - i) * 4;
+    p[0]=(uint8_t)(a[i]>>24); p[1]=(uint8_t)(a[i]>>16);
+    p[2]=(uint8_t)(a[i]>>8);  p[3]=(uint8_t)a[i];
+  }
+}
+// r = a + b (mod m), a,b < m
+static void feAddMod(McxFe r, const McxFe a, const McxFe b, const McxFe m) {
+  uint64_t carry = 0;
+  McxFe t;
+  for (int i = 0; i < 8; i++) {
+    uint64_t v = (uint64_t)a[i] + b[i] + carry;
+    t[i] = (uint32_t)v; carry = v >> 32;
+  }
+  if (carry || feCmp(t, m) >= 0) {
+    uint64_t borrow = 0;
+    for (int i = 0; i < 8; i++) {
+      uint64_t v = (uint64_t)t[i] - m[i] - borrow;
+      t[i] = (uint32_t)v; borrow = (v >> 63) & 1;
+    }
+  }
+  feCopy(r, t);
+}
+// r = a - b (mod m), a,b < m
+static void feSubMod(McxFe r, const McxFe a, const McxFe b, const McxFe m) {
+  uint64_t borrow = 0;
+  McxFe t;
+  for (int i = 0; i < 8; i++) {
+    uint64_t v = (uint64_t)a[i] - b[i] - borrow;
+    t[i] = (uint32_t)v; borrow = (v >> 63) & 1;
+  }
+  if (borrow) {
+    uint64_t carry = 0;
+    for (int i = 0; i < 8; i++) {
+      uint64_t v = (uint64_t)t[i] + m[i] + carry;
+      t[i] = (uint32_t)v; carry = v >> 32;
+    }
+  }
+  feCopy(r, t);
+}
+// r = a * b (mod m) where 2^256 == c (mod m), c < 2^130. Fold reduction.
+static void feMulMod(McxFe r, const McxFe a, const McxFe b,
+                     const McxFe m, const McxFe c) {
+  uint32_t x[16];
+  memset(x, 0, sizeof(x));
+  for (int i = 0; i < 8; i++) {
+    uint64_t carry = 0;
+    for (int j = 0; j < 8; j++) {
+      uint64_t v = (uint64_t)a[i] * b[j] + x[i+j] + carry;
+      x[i+j] = (uint32_t)v; carry = v >> 32;
+    }
+    x[i+8] = (uint32_t)carry;
+  }
+  for (int iter = 0; iter < 10; iter++) {
+    bool hiZero = true;
+    for (int i = 8; i < 16; i++) if (x[i]) { hiZero = false; break; }
+    if (hiZero) break;
+    uint32_t y[16];
+    memset(y, 0, sizeof(y));
+    // y = hi * c
+    for (int i = 0; i < 8; i++) {
+      uint64_t carry = 0;
+      for (int j = 0; j < 8; j++) {
+        uint64_t v = (uint64_t)x[8+i] * c[j] + y[i+j] + carry;
+        y[i+j] = (uint32_t)v; carry = v >> 32;
+      }
+      y[i+8] = (uint32_t)carry;
+    }
+    // y += lo
+    uint64_t carry = 0;
+    for (int i = 0; i < 8; i++) {
+      uint64_t v = (uint64_t)y[i] + x[i] + carry;
+      y[i] = (uint32_t)v; carry = v >> 32;
+    }
+    for (int i = 8; carry && i < 16; i++) {
+      uint64_t v = (uint64_t)y[i] + carry;
+      y[i] = (uint32_t)v; carry = v >> 32;
+    }
+    memcpy(x, y, sizeof(x));
+  }
+  McxFe t;
+  memcpy(t, x, sizeof(t));
+  if (feCmp(t, m) >= 0) feSubMod(t, t, m, m);  // t-m, already < 2m here
+  feCopy(r, t);
+}
+static void feMulP(McxFe r, const McxFe a, const McxFe b) { feMulMod(r, a, b, kMcxP, kMcxCp); }
+static void feAddP(McxFe r, const McxFe a, const McxFe b) { feAddMod(r, a, b, kMcxP); }
+static void feSubP(McxFe r, const McxFe a, const McxFe b) { feSubMod(r, a, b, kMcxP); }
+static void feMulN(McxFe r, const McxFe a, const McxFe b) { feMulMod(r, a, b, kMcxN, kMcxCn); }
+static void feAddN(McxFe r, const McxFe a, const McxFe b) { feAddMod(r, a, b, kMcxN); }
+// r = a^(m-2) mod m (Fermat), a != 0
+static void feInvMod(McxFe r, const McxFe a, const McxFe m, const McxFe c) {
+  McxFe exp;
+  feCopy(exp, m);
+  exp[0] -= 2;  // m is odd and > 2 for both p and n; no borrow past limb 0
+  McxFe result = {1,0,0,0,0,0,0,0};
+  McxFe base;
+  feCopy(base, a);
+  for (int i = 0; i < 256; i++) {
+    if ((exp[i >> 5] >> (i & 31)) & 1u) feMulMod(result, result, base, m, c);
+    if (i != 255) feMulMod(base, base, base, m, c);
+  }
+  feCopy(r, result);
+}
+static void feCmov(McxFe r, const McxFe a, uint32_t cond) {
+  uint32_t mask = 0u - (cond & 1u);
+  for (int i = 0; i < 8; i++) r[i] = (r[i] & ~mask) | (a[i] & mask);
+}
+
+struct McxPoint { McxFe x, y, z; };  // Jacobian; z == 0 is infinity
+static void pointInf(McxPoint* p) {
+  memset(p->x, 0, sizeof(p->x));
+  p->y[0] = 1; for (int i = 1; i < 8; i++) p->y[i] = 0;
+  memset(p->z, 0, sizeof(p->z));
+}
+static void pointDouble(McxPoint* r, const McxPoint* p) {
+  if (feIsZero(p->z) || feIsZero(p->y)) { pointInf(r); return; }
+  McxFe y2, s, m, x3, y3, z3, t;
+  feMulP(y2, p->y, p->y);
+  feMulP(s, p->x, y2);
+  feAddP(s, s, s); feAddP(s, s, s);            // S = 4*x*y^2
+  feMulP(m, p->x, p->x);
+  feAddP(t, m, m); feAddP(m, t, m);            // M = 3*x^2
+  feMulP(x3, m, m);
+  feSubP(x3, x3, s); feSubP(x3, x3, s);        // x' = M^2 - 2S
+  feMulP(y3, y2, y2);
+  feAddP(y3, y3, y3); feAddP(y3, y3, y3); feAddP(y3, y3, y3);  // 8*y^4
+  feSubP(t, s, x3);
+  feMulP(t, m, t);
+  feSubP(y3, t, y3);                           // y' = M*(S-x') - 8*y^4
+  feMulP(z3, p->y, p->z);
+  feAddP(z3, z3, z3);                          // z' = 2*y*z
+  feCopy(r->x, x3); feCopy(r->y, y3); feCopy(r->z, z3);
+}
+static void pointAdd(McxPoint* r, const McxPoint* p, const McxPoint* q) {
+  if (feIsZero(p->z)) { *r = *q; return; }
+  if (feIsZero(q->z)) { *r = *p; return; }
+  McxFe z1z1, z2z2, u1, u2, s1, s2, h, rr, h2, h3, x3, y3, z3, t;
+  feMulP(z1z1, p->z, p->z);
+  feMulP(z2z2, q->z, q->z);
+  feMulP(u1, p->x, z2z2);
+  feMulP(u2, q->x, z1z1);
+  feMulP(s1, p->y, q->z); feMulP(s1, s1, z2z2);
+  feMulP(s2, q->y, p->z); feMulP(s2, s2, z1z1);
+  if (feCmp(u1, u2) == 0) {
+    if (feCmp(s1, s2) != 0) { pointInf(r); return; }
+    pointDouble(r, p);
+    return;
+  }
+  feSubP(h, u2, u1);
+  feSubP(rr, s2, s1);
+  feAddP(rr, rr, rr);                          // r = 2*(s2-s1)
+  feAddP(t, h, h);
+  feMulP(h2, t, t);                            // (2h)^2
+  feMulP(h3, h, h2);                           // h*(2h)^2
+  feMulP(x3, rr, rr);
+  feSubP(x3, x3, h3);
+  feMulP(t, u1, h2);
+  feSubP(x3, x3, t); feSubP(x3, x3, t);        // x3 = r^2 - h3 - 2*u1*h2
+  feMulP(t, u1, h2);
+  feSubP(t, t, x3);
+  feMulP(y3, rr, t);
+  feMulP(t, s1, h3);
+  feAddP(t, t, t);
+  feSubP(y3, y3, t);                           // y3 = r*(u1*h2-x3) - 2*s1*h3
+  feAddP(t, p->z, q->z);
+  feMulP(z3, t, t);
+  feSubP(z3, z3, z1z1); feSubP(z3, z3, z2z2);
+  feMulP(z3, z3, h);                           // z3 = ((z1+z2)^2-z1^2-z2^2)*h
+  feCopy(r->x, x3); feCopy(r->y, y3); feCopy(r->z, z3);
+}
+// r = k * (ax, ay), k in [0, n). Double-and-add-always.
+static void pointMul(McxPoint* r, const McxFe k, const McxFe ax, const McxFe ay) {
+  McxPoint acc, base, tmp;
+  pointInf(&acc);
+  feCopy(base.x, ax); feCopy(base.y, ay);
+  memset(base.z, 0, sizeof(base.z)); base.z[0] = 1;
+  for (int i = 255; i >= 0; i--) {
+    pointDouble(&tmp, &acc);
+    acc = tmp;
+    pointAdd(&tmp, &acc, &base);
+    uint32_t bit = (k[i >> 5] >> (i & 31)) & 1u;
+    feCmov(acc.x, tmp.x, bit);
+    feCmov(acc.y, tmp.y, bit);
+    feCmov(acc.z, tmp.z, bit);
+  }
+  *r = acc;
+}
+static bool pointToAffine(const McxPoint* p, McxFe ax, McxFe ay) {
+  if (feIsZero(p->z)) return false;
+  McxFe zi, zi2, zi3;
+  feInvMod(zi, p->z, kMcxP, kMcxCp);
+  feMulP(zi2, zi, zi);
+  feMulP(zi3, zi2, zi);
+  feMulP(ax, p->x, zi2);
+  feMulP(ay, p->y, zi3);
+  return true;
+}
+static bool scalarValid(const McxFe d) {
+  return !feIsZero(d) && feCmp(d, kMcxN) < 0;
+}
+static bool randomScalar(McxFe d) {
+  for (int tries = 0; tries < 64; tries++) {
+    uint8_t buf[32];
+    if (!mcxCryptoRandom(buf, sizeof(buf))) return false;
+    feFromBytes(d, buf);
+    if (scalarValid(d)) return true;
+  }
+  return false;
+}
+static void hashToScalar(McxFe z, const uint8_t* hash, unsigned hash_size) {
+  uint8_t buf[32];
+  memset(buf, 0, sizeof(buf));
+  unsigned take = hash_size < 32 ? hash_size : 32;
+  memcpy(buf + (32 - take), hash, take);
+  feFromBytes(z, buf);
+  if (feCmp(z, kMcxN) >= 0) feSubMod(z, z, kMcxN, kMcxN);
 }
 
 static int uECC_sign(const uint8_t* private_key, const uint8_t* message_hash,
                      unsigned hash_size, uint8_t* signature, uECC_Curve /*curve*/) {
   if (!private_key || !message_hash || !signature || hash_size == 0) return 0;
-  mbedtls_ecp_group grp;
-  if (!mcxEcpGroupLoad(&grp)) return 0;
-  mbedtls_mpi d, r, s;
-  mbedtls_mpi_init(&d); mbedtls_mpi_init(&r); mbedtls_mpi_init(&s);
-  int ok = 0;
-  if (mbedtls_mpi_read_binary(&d, private_key, 32) == 0 &&
-      mbedtls_ecp_check_privkey(&grp, &d) == 0 &&
-      mbedtls_ecdsa_sign(&grp, &r, &s, &d, message_hash, hash_size,
-                         mcxMbedtlsRng, NULL) == 0 &&
-      mbedtls_mpi_write_binary(&r, signature, 32) == 0 &&
-      mbedtls_mpi_write_binary(&s, signature + 32, 32) == 0) {
-    ok = 1;
+  McxFe d, z;
+  feFromBytes(d, private_key);
+  if (!scalarValid(d)) return 0;
+  hashToScalar(z, message_hash, hash_size);
+  for (int tries = 0; tries < 64; tries++) {
+    McxFe k, r, s, t;
+    if (!randomScalar(k)) return 0;
+    McxPoint rp;
+    pointMul(&rp, k, kMcxGx, kMcxGy);
+    McxFe rx, ry;
+    if (!pointToAffine(&rp, rx, ry)) continue;
+    feCopy(r, rx);
+    if (feCmp(r, kMcxN) >= 0) feSubMod(r, r, kMcxN, kMcxN);
+    if (feIsZero(r)) continue;
+    feMulN(t, r, d);
+    feAddN(t, t, z);
+    McxFe kinv;
+    feInvMod(kinv, k, kMcxN, kMcxCn);
+    feMulN(s, kinv, t);
+    if (feIsZero(s)) continue;
+    // low-s (canonical form the PC miner / node signer produces)
+    McxFe halfN;
+    feCopy(halfN, kMcxN);
+    for (int i = 0; i < 8; i++) {
+      uint32_t carryIn = (i < 7) ? (halfN[i+1] & 1u) << 31 : 0;
+      halfN[i] = (halfN[i] >> 1) | carryIn;
+    }
+    if (feCmp(s, halfN) > 0) feSubMod(s, kMcxN, s, kMcxN);
+    feToBytes(r, signature);
+    feToBytes(s, signature + 32);
+    return 1;
   }
-  mbedtls_mpi_free(&d); mbedtls_mpi_free(&r); mbedtls_mpi_free(&s);
-  mbedtls_ecp_group_free(&grp);
-  return ok;
+  return 0;
 }
-
 static int uECC_verify(const uint8_t* public_key, const uint8_t* message_hash,
                        unsigned hash_size, const uint8_t* signature,
                        uECC_Curve /*curve*/) {
   if (!public_key || !message_hash || !signature || hash_size == 0) return 0;
-  mbedtls_ecp_group grp;
-  if (!mcxEcpGroupLoad(&grp)) return 0;
-  mbedtls_ecp_point Q;
-  mbedtls_ecp_point_init(&Q);
-  mbedtls_mpi r, s;
-  mbedtls_mpi_init(&r); mbedtls_mpi_init(&s);
-  int ok = 0;
-  uint8_t pub65[65];
-  pub65[0] = 0x04;
-  memcpy(pub65 + 1, public_key, 64);
-  if (mbedtls_ecp_point_read_binary(&grp, &Q, pub65, sizeof(pub65)) == 0 &&
-      mbedtls_mpi_read_binary(&r, signature, 32) == 0 &&
-      mbedtls_mpi_read_binary(&s, signature + 32, 32) == 0 &&
-      mbedtls_ecdsa_verify(&grp, message_hash, hash_size, &Q, &r, &s) == 0) {
-    ok = 1;
-  }
-  mbedtls_mpi_free(&r); mbedtls_mpi_free(&s);
-  mbedtls_ecp_point_free(&Q);
-  mbedtls_ecp_group_free(&grp);
-  return ok;
+  McxFe qx, qy, r, s, z;
+  feFromBytes(qx, public_key);
+  feFromBytes(qy, public_key + 32);
+  feFromBytes(r, signature);
+  feFromBytes(s, signature + 32);
+  if (feCmp(qx, kMcxP) >= 0 || feCmp(qy, kMcxP) >= 0) return 0;
+  if (!scalarValid(r) || !scalarValid(s)) return 0;
+  // Q on curve: y^2 == x^3 + 7 (mod p)
+  McxFe lhs, rhs, t;
+  feMulP(lhs, qy, qy);
+  feMulP(rhs, qx, qx); feMulP(rhs, rhs, qx);
+  memset(t, 0, sizeof(t)); t[0] = 7;
+  feAddP(rhs, rhs, t);
+  if (feCmp(lhs, rhs) != 0) return 0;
+  hashToScalar(z, message_hash, hash_size);
+  McxFe w, u1, u2;
+  feInvMod(w, s, kMcxN, kMcxCn);
+  feMulN(u1, z, w);
+  feMulN(u2, r, w);
+  McxPoint p1, p2, sum;
+  pointMul(&p1, u1, kMcxGx, kMcxGy);
+  pointMul(&p2, u2, qx, qy);
+  pointAdd(&sum, &p1, &p2);
+  McxFe ax, ay;
+  if (!pointToAffine(&sum, ax, ay)) return 0;
+  if (feCmp(ax, kMcxN) >= 0) feSubMod(ax, ax, kMcxN, kMcxN);
+  return feCmp(ax, r) == 0 ? 1 : 0;
 }
-
 static int uECC_make_key(uint8_t* public_key, uint8_t* private_key,
                          uECC_Curve /*curve*/) {
   if (!public_key || !private_key) return 0;
-  mbedtls_ecp_group grp;
-  if (!mcxEcpGroupLoad(&grp)) return 0;
-  mbedtls_mpi d;
-  mbedtls_mpi_init(&d);
-  mbedtls_ecp_point Q;
-  mbedtls_ecp_point_init(&Q);
-  int ok = 0;
-  if (mbedtls_ecp_gen_keypair(&grp, &d, &Q, mcxMbedtlsRng, NULL) == 0 &&
-      mbedtls_mpi_write_binary(&d, private_key, 32) == 0) {
-    uint8_t pub65[65];
-    size_t olen = 0;
-    if (mbedtls_ecp_point_write_binary(&grp, &Q, MBEDTLS_ECP_PF_UNCOMPRESSED,
-                                        &olen, pub65, sizeof(pub65)) == 0 &&
-        olen == 65) {
-      memcpy(public_key, pub65 + 1, 64);
-      ok = 1;
-    }
-  }
-  mbedtls_mpi_free(&d);
-  mbedtls_ecp_point_free(&Q);
-  mbedtls_ecp_group_free(&grp);
-  return ok;
+  McxFe d;
+  if (!randomScalar(d)) return 0;
+  feToBytes(d, private_key);
+  return uECC_compute_public_key(private_key, public_key, NULL);
 }
-
 static int uECC_compute_public_key(const uint8_t* private_key, uint8_t* public_key,
                                    uECC_Curve /*curve*/) {
   if (!private_key || !public_key) return 0;
-  mbedtls_ecp_group grp;
-  if (!mcxEcpGroupLoad(&grp)) return 0;
-  mbedtls_mpi d;
-  mbedtls_mpi_init(&d);
-  mbedtls_ecp_point Q;
-  mbedtls_ecp_point_init(&Q);
-  int ok = 0;
-  if (mbedtls_mpi_read_binary(&d, private_key, 32) == 0 &&
-      mbedtls_ecp_check_privkey(&grp, &d) == 0 &&
-      mbedtls_ecp_mul(&grp, &Q, &d, &grp.G, mcxMbedtlsRng, NULL) == 0) {
-    uint8_t pub65[65];
-    size_t olen = 0;
-    if (mbedtls_ecp_point_write_binary(&grp, &Q, MBEDTLS_ECP_PF_UNCOMPRESSED,
-                                        &olen, pub65, sizeof(pub65)) == 0 &&
-        olen == 65) {
-      memcpy(public_key, pub65 + 1, 64);
-      ok = 1;
-    }
-  }
-  mbedtls_mpi_free(&d);
-  mbedtls_ecp_point_free(&Q);
-  mbedtls_ecp_group_free(&grp);
-  return ok;
+  McxFe d;
+  feFromBytes(d, private_key);
+  if (!scalarValid(d)) return 0;
+  McxPoint p;
+  pointMul(&p, d, kMcxGx, kMcxGy);
+  McxFe ax, ay;
+  if (!pointToAffine(&p, ax, ay)) return 0;
+  feToBytes(ax, public_key);
+  feToBytes(ay, public_key + 32);
+  return 1;
 }
 
 // ── WebSockets client shim (WiFiClient; RFC 6455) ───────────────────────────
@@ -408,14 +994,6 @@ static const char* mcxStrcasestr(const char* hay, const char* needle) {
     if (i == nl) return p;
   }
   return NULL;
-}
-
-static bool mcxSha1(const uint8_t* data, size_t len, uint8_t out[20]) {
-#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
-  return mbedtls_sha1(data, len, out) == 0;
-#else
-  return mbedtls_sha1_ret(data, len, out) == 0;
-#endif
 }
 
 class WebSocketsClient {
@@ -580,7 +1158,7 @@ class WebSocketsClient {
     }
     char keyB64[25];
     size_t keyLen = 0;
-    if (mbedtls_base64_encode((unsigned char*)keyB64, sizeof(keyB64), &keyLen,
+    if (mcxBase64Encode((unsigned char*)keyB64, sizeof(keyB64), &keyLen,
                               keyRaw, 16) != 0) {
       return false;
     }
@@ -593,7 +1171,7 @@ class WebSocketsClient {
     if (!mcxSha1((const uint8_t*)acceptSrc, strlen(acceptSrc), sha1out)) return false;
     char acceptB64[29];
     size_t acceptLen = 0;
-    if (mbedtls_base64_encode((unsigned char*)acceptB64, sizeof(acceptB64),
+    if (mcxBase64Encode((unsigned char*)acceptB64, sizeof(acceptB64),
                               &acceptLen, sha1out, 20) != 0) {
       return false;
     }
@@ -1791,20 +2369,13 @@ static void logf_(const char* tag, const char* fmt, ...) {
   Serial.printf("[%8lu][MCX-%s] %s\r\n", (unsigned long)millis(), tag, buf);
 }
 
-// ── SHA256 (mbedtls 2.x / 3.x compatible) ───────────────────────────────────
+// ── SHA256 one-shot (in-file implementation above) ─────────────────────────
 static void mcxSha256(const uint8_t* in, size_t n, uint8_t out[32]) {
-  mbedtls_sha256_context c;
-  mbedtls_sha256_init(&c);
-#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
-  mbedtls_sha256_starts(&c, 0);
-  mbedtls_sha256_update(&c, in, n);
-  mbedtls_sha256_finish(&c, out);
-#else
-  mbedtls_sha256_starts_ret(&c, 0);
-  mbedtls_sha256_update_ret(&c, in, n);
-  mbedtls_sha256_finish_ret(&c, out);
-#endif
-  mbedtls_sha256_free(&c);
+  McxSha256Ctx c;
+  mcxSha256Init(&c);
+  mcxSha256Update(&c, in, n);
+  mcxSha256Final(&c, out);
+  ((void)0);
 }
 
 static void hexEncode(const uint8_t* in, size_t n, char* out /* 2n+1 */) {
@@ -3157,6 +3728,8 @@ static int      gPhase = PH_WIFI;
 static uint32_t gLastFrameMs = 0;
 static uint32_t gConnectedMs = 0;
 static uint32_t gRegisterSentMs = 0;
+static bool     gRegisterDeferred = false;  // WS up, waiting for NTP before register
+static uint32_t gRegisterWaitStartMs = 0;
 static bool     gWsBegun = false;   // begin() called exactly once (see wsEnsureBegun)
 static char     gNodeHost[64] = ""; // active node host (MCX_NODE_HOST)
 static uint16_t gNodePort = 0;      // active node port
@@ -3225,8 +3798,12 @@ static uint8_t  gChalSeed[32];
 static uint32_t gChalMemSize = 0;
 static uint32_t gChalProduced = 0;
 static uint64_t gChalCounter = 0;
-static mbedtls_sha256_context gChalOuter;
+static McxSha256Ctx gChalOuter;
 static bool     gChalOuterInit = false;
+static uint32_t gChalSeedWords[8] = {0};
+static uint32_t gChalStartMs = 0;
+static uint32_t gChalNextLogPct = 25;
+static bool     gChalHw = false;  // HW inner hashes (probe-verified)
 
 // deferred PoW
 static bool     gPowPending = false;
@@ -3845,6 +4422,7 @@ static bool wsSend(const char* json, size_t len) {
 }
 
 static void sendRegister() {
+  gRegisterDeferred = false;
   char authMsg[128];
   int64_t ts = (int64_t)time(nullptr);
   snprintf(authMsg, sizeof(authMsg), "%s%s%lld", gMinerId, gWallet, (long long)ts);
@@ -4012,12 +4590,17 @@ static void doReconnect(const char* why) {
   logf_("WS", "reconnect (%s): app state reset, library retry owns redial", why);
   gWsUp = false;
   gRegistered = false;
+  gRegisterSentMs = 0;
+  gRegisterDeferred = false;
   gHasMaze = false;
   gHasGhost = false;
   clearSealedSet();
   gAwait = AWAIT_NONE;
   gChalPending = false;
-  if (gChalOuterInit) { mbedtls_sha256_free(&gChalOuter); gChalOuterInit = false; }
+  gChalStartMs = 0;
+  gChalHw = false;
+  mcxChalHwRelease();
+  if (gChalOuterInit) { ((void)0); gChalOuterInit = false; }
   gPowPending = false;
   gPowSolved = false;
   gHasPrev = false;
@@ -4066,28 +4649,15 @@ static void wsEnsureBegun() {
 // local patch (memory): incremental SHA-256 fed by OutBuf's sink, so the canonical text is never held whole.
 static void blkHashSink(void* ctx, const char* p, size_t n) {
   mcxWdtFeed();
-  mbedtls_sha256_context* c = (mbedtls_sha256_context*)ctx;
-#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
-  mbedtls_sha256_update(c, (const unsigned char*)p, n);
-#else
-  mbedtls_sha256_update_ret(c, (const unsigned char*)p, n);
-#endif
+  McxSha256Ctx* c = (McxSha256Ctx*)ctx;
+  mcxSha256Update(c, (const unsigned char*)p, n);
 }
-static void blkHashStart(mbedtls_sha256_context* c) {
-  mbedtls_sha256_init(c);
-#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
-  mbedtls_sha256_starts(c, 0);
-#else
-  mbedtls_sha256_starts_ret(c, 0);
-#endif
+static void blkHashStart(McxSha256Ctx* c) {
+  mcxSha256Init(c);
 }
-static void blkHashFinish(mbedtls_sha256_context* c, uint8_t out[32]) {
-#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
-  mbedtls_sha256_finish(c, out);
-#else
-  mbedtls_sha256_finish_ret(c, out);
-#endif
-  mbedtls_sha256_free(c);
+static void blkHashFinish(McxSha256Ctx* c, uint8_t out[32]) {
+  mcxSha256Final(c, out);
+  ((void)0);
 }
 
 // local patch (diagnostic): byte size of the object/array that starts at payload[v] ('{' or '['),
@@ -4272,7 +4842,7 @@ static void handleProduceBlock(const char* payload, size_t len) {
   }
 
   // 2) hash = sha256(canonical(block minus excluded, sorted)), streamed
-  mbedtls_sha256_context hc;
+  McxSha256Ctx hc;
   blkHashStart(&hc);
   char hb[512];
   OutBuf ho; ho.p = hb; ho.cap = sizeof(hb); ho.len = 0; ho.fail = false;
@@ -4348,7 +4918,7 @@ static void blockHashSelfTest() {
     if (ok) { mcxSha256((const uint8_t*)buf, o.len, d1); blen = o.len; buf[blen] = 0; }
   }
   if (ok) {
-    mbedtls_sha256_context hc;
+    McxSha256Ctx hc;
     blkHashStart(&hc);
     char tiny[7];
     OutBuf s; s.p = tiny; s.cap = sizeof(tiny); s.len = 0; s.fail = false;
@@ -5380,7 +5950,11 @@ static void handleMessage(const char* payload, size_t len) {
     logf_("REG", "registered OK (balance %s)", balStr);
   } else if (strcmp(type, "registration_failed") == 0) {
     gRegFailStreak++;
-    logf_("REG", "FAILED: %s (streak %d)", doc["error"] | "?", gRegFailStreak);
+    logf_("REG", "FAILED: %s (streak %d, ts=%lld, ntp=%s)", doc["error"] | "?",
+          gRegFailStreak, (long long)time(nullptr),
+          gNtpOk ? "ok" : (gNtpDead ? "dead" : "wait"));
+    if (!gNtpOk)
+      logf_("REG", "clock not synced yet - this is usually the timestamp, not a ban; waiting for NTP on reconnect");
     doReconnect("registration failed");
   } else if (strcmp(type, "memory_challenge_request") == 0) {
     const char* seed = doc["seed"] | (const char*)"";
@@ -5388,7 +5962,7 @@ static void handleMessage(const char* payload, size_t len) {
     size_t sl = strlen(seed);
     size_t outl = 0;
     if (!*seed || sl >= sizeof(gChalSeedB64) ||
-        mbedtls_base64_decode(gChalSeed, sizeof(gChalSeed), &outl,
+        mcxBase64Decode(gChalSeed, sizeof(gChalSeed), &outl,
                               (const unsigned char*)seed, sl) != 0 ||
         outl != 32) {
       logf_("CHAL", "bad challenge seed");
@@ -5401,20 +5975,25 @@ static void handleMessage(const char* payload, size_t len) {
       return;
     }
     memcpy(gChalSeedB64, seed, sl + 1);
+    for (int i = 0; i < 8; i++)
+      gChalSeedWords[i] = ((uint32_t)gChalSeed[i*4] << 24) |
+                          ((uint32_t)gChalSeed[i*4+1] << 16) |
+                          ((uint32_t)gChalSeed[i*4+2] << 8) |
+                          (uint32_t)gChalSeed[i*4+3];
     gChalMemSize = memSize;
     gChalProduced = 0;
     gChalCounter = 0;
-    if (gChalOuterInit) mbedtls_sha256_free(&gChalOuter);
-    mbedtls_sha256_init(&gChalOuter);
-#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
-    mbedtls_sha256_starts(&gChalOuter, 0);
-#else
-    mbedtls_sha256_starts_ret(&gChalOuter, 0);
-#endif
+    gChalStartMs = millis();
+    gChalNextLogPct = 25;
+    gRegisterSentMs = 0;  // challenge has its own 55 s timer; register timer must not kill it
+    if (gChalOuterInit) ((void)0);
+    mcxSha256Init(&gChalOuter);
     gChalOuterInit = true;
     gChalPending = true;
     gPhase = PH_CHALLENGE;
-    logf_("CHAL", "computing %u bytes commitment...", (unsigned)memSize);
+    gChalHw = mcxChalHwProbe(gChalSeedWords);
+    logf_("CHAL", "computing %u bytes commitment (%s inner + software outer, node expiry 60s)...",
+          (unsigned)memSize, gChalHw ? "HW SHA" : "software");
   } else if (strcmp(type, "error") == 0) {
     const char* m = doc["message"] | "";
     logf_("RX", "server error: %s", m);
@@ -5495,27 +6074,38 @@ static void onWsEvent(WStype_t type, uint8_t* payload, size_t len) {
       gLastFrameMs = millis();
       gMazeAskDone = false;
       logf_("WS", "connected to %s:%d", gNodeHost, (int)gNodePort);
-      // No NTP gate on register: a slow or blocked NTP path used to loop
-      // connect/disconnect here for up to 180 s (and never register at all
-      // where UDP 123 is blocked). Register anyway; if the clock is
-      // actually off, the node answers registration_failed, which is
-      // already handled. NTP still runs in the background (ntpWatchdog).
+      // Wait briefly for NTP before the first register: registering with
+      // an unsynced clock gets "Invalid signature or banned" (the node
+      // checks timestamp +/-120 s first) and loops. The socket stays up
+      // while waiting; registerTick() sends once NTP syncs. After
+      // NTP_REGISTER_WAIT_MS (or NTP declared dead) register anyway so a
+      // blocked UDP 123 can never stall the miner forever.
+      gRegisterSentMs = 0;
       if (!gNtpOk && !gNtpDead) {
-        logf_("WS", "NTP not synced yet - registering anyway (node rejects if clock is off)");
+        gRegisterDeferred = true;
+        gRegisterWaitStartMs = millis();
+        logf_("WS", "connected - waiting for NTP before register (max %lus)",
+              (unsigned long)(NTP_REGISTER_WAIT_MS / 1000));
+      } else {
+        if (gNtpDead) logf_("WS", "WARNING: registering with unsynced clock (no NTP) - node may reject timestamp");
+        sendRegister();
       }
-      if (gNtpDead) logf_("WS", "WARNING: registering with unsynced clock (no NTP) - node may reject timestamp");
-      sendRegister();
       break;
     }
     case WStype_DISCONNECTED: {
       bool wasUp = gWsUp;
       gWsUp = false;
       gRegistered = false;
+      gRegisterSentMs = 0;
+      gRegisterDeferred = false;
+      gChalStartMs = 0;
       gHasMaze = false;
       gHasGhost = false;
       gAwait = AWAIT_NONE;
       gChalPending = false;
-      if (gChalOuterInit) { mbedtls_sha256_free(&gChalOuter); gChalOuterInit = false; }
+      gChalHw = false;
+      mcxChalHwRelease();
+      if (gChalOuterInit) { ((void)0); gChalOuterInit = false; }
       gPowPending = false;
       gHasPrev = false;
       gMazeAskDone = false;
@@ -5622,8 +6212,19 @@ static void wsWatchdog(uint32_t now) {
     doReconnect("silence timeout");
     return;
   }
-  // register/challenge stall
-  if (gWsUp && !gRegistered && gRegisterSentMs != 0 &&
+  // Challenge stall: its own timer from challenge receipt. The node
+  // expires the challenge after 60 s, so give up at 55 s and retry clean
+  // instead of sending a stale commitment. Crucially this is separate
+  // from the register timer: 8 MiB of software SHA in Wokwi takes ~35 s,
+  // which used to trip the 35 s register timeout mid-computation.
+  if (gWsUp && gChalPending && gChalStartMs != 0 &&
+      (now - gChalStartMs) > CHALLENGE_TIMEOUT_MS) {
+    doReconnect("challenge deadline");
+    return;
+  }
+  // register stall (not while computing the challenge, not while
+  // deferred waiting for NTP)
+  if (gWsUp && !gRegistered && !gChalPending && gRegisterSentMs != 0 &&
       (now - gRegisterSentMs) > REGISTER_TIMEOUT_MS) {
     doReconnect("register timeout");
     return;
@@ -5732,38 +6333,97 @@ static void ntpWatchdog(uint32_t now) {
     }
   }
 }
+// Send the deferred register once the clock is valid (or the wait cap
+// expires / NTP is declared dead, so blocked UDP 123 cannot stall us).
+static void registerTick(uint32_t now) {
+  if (!gWsUp || gRegistered || !gRegisterDeferred) return;
+  if (gNtpOk || gNtpDead ||
+      (now - gRegisterWaitStartMs) > NTP_REGISTER_WAIT_MS) {
+    if (!gNtpOk)
+      logf_("WS", "NTP wait over - registering with unsynced clock (node may reject timestamp)");
+    else
+      logf_("WS", "NTP synced - registering now");
+    sendRegister();
+  }
+}
+
 // ======= DEFERRED HEAVY WORK (time-sliced) =======
 static void challengeTick() {
   if (!gChalPending || !gChalOuterInit) return;
   uint32_t t0 = millis();
-  uint8_t inbuf[40], inner[32];
-  memcpy(inbuf, gChalSeed, 32);
-  while (gChalProduced < gChalMemSize) {
-    for (int i = 0; i < 8; i++)
-      inbuf[32 + i] = (uint8_t)((gChalCounter >> (56 - 8 * i)) & 0xFF);
-    mcxSha256(inbuf, 40, inner);
-#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
-    mbedtls_sha256_update(&gChalOuter, inner, 32);
-#else
-    mbedtls_sha256_update_ret(&gChalOuter, inner, 32);
+  if (gChalMemSize % 64 == 0) {
+    // Fast exact path (see mcxSha256ChallengePair). Long slice: the old
+    // 8 ms slice + loop overhead wasted ~20% of an already slow emulated
+    // CPU and pushed 8 MiB past the register timeout.
+    while (gChalProduced < gChalMemSize) {
+#if MCX_HW_SHA256
+      if (gChalHw) {
+        uint32_t w[16];
+        if (mcxHwSha256ChallengeInner(gChalSeedWords,
+                                      (uint32_t)gChalCounter, w) &&
+            mcxHwSha256ChallengeInner(gChalSeedWords,
+                                      (uint32_t)gChalCounter + 1, w + 8)) {
+          mcxSha256CompressFast8(gChalOuter.h, w);
+          gChalOuter.len += 64;
+        } else {
+          // HW failed mid-challenge: outer state is untouched for
+          // this pair, so redo it in software and stay software.
+          gChalHw = false;
+          mcxChalHwRelease();
+          logf_("CHAL", "HW SHA failed at %u/%u bytes - software fallback",
+                (unsigned)gChalProduced, (unsigned)gChalMemSize);
+          mcxSha256ChallengePair(&gChalOuter, gChalSeedWords,
+                                 (uint32_t)gChalCounter);
+        }
+      } else
 #endif
-    gChalCounter++;
-    gChalProduced += 32;
-    if ((gChalCounter & 0x3FF) == 0 && (millis() - t0) > 8) break;
+      {
+        mcxSha256ChallengePair(&gChalOuter, gChalSeedWords,
+                               (uint32_t)gChalCounter);
+      }
+      gChalCounter += 2;
+      gChalProduced += 64;
+      if ((gChalCounter & 0x7F) == 0) {
+        mcxWdtFeed();
+        if ((millis() - t0) > CHALLENGE_SLICE_MS) break;
+      }
+    }
+  } else {
+    uint8_t inbuf[40], inner[32];
+    memcpy(inbuf, gChalSeed, 32);
+    while (gChalProduced < gChalMemSize) {
+      for (int i = 0; i < 8; i++)
+        inbuf[32 + i] = (uint8_t)((gChalCounter >> (56 - 8 * i)) & 0xFF);
+      mcxSha256(inbuf, 40, inner);
+      mcxSha256Update(&gChalOuter, inner, 32);
+      gChalCounter++;
+      gChalProduced += 32;
+      if ((gChalCounter & 0x3F) == 0) {
+        mcxWdtFeed();
+        if ((millis() - t0) > CHALLENGE_SLICE_MS) break;
+      }
+    }
+  }
+  if (gChalMemSize > 0 && gChalProduced < gChalMemSize) {
+    uint32_t pct = (uint32_t)((uint64_t)gChalProduced * 100 / gChalMemSize);
+    if (pct >= gChalNextLogPct) {
+      logf_("CHAL", "commitment %lu%% (%lums elapsed)",
+            (unsigned long)pct,
+            (unsigned long)(millis() - gChalStartMs));
+      gChalNextLogPct += 25;
+    }
   }
   if (gChalProduced >= gChalMemSize) {
     uint8_t digest[32];
-#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
-    mbedtls_sha256_finish(&gChalOuter, digest);
-#else
-    mbedtls_sha256_finish_ret(&gChalOuter, digest);
-#endif
-    mbedtls_sha256_free(&gChalOuter);
+    mcxSha256Final(&gChalOuter, digest);
+    ((void)0);
     gChalOuterInit = false;
     gChalPending = false;
+    gChalHw = false;
+    mcxChalHwRelease();
     char b64[48];
     size_t olen = 0;
-    mbedtls_base64_encode((unsigned char*)b64, sizeof(b64), &olen, digest, 32);
+    mcxBase64Encode((unsigned char*)b64, sizeof(b64), &olen, digest, 32);
     b64[olen] = 0;
     char out[320];
     int n = snprintf(out, sizeof(out),
@@ -5777,7 +6437,7 @@ static void challengeTick() {
     }
     gRegisterSentMs = millis();   // reuse register timer for the reply window
     gPhase = PH_REGISTER;
-    logf_("CHAL", "commitment response queued (%u bytes hashed)", (unsigned)gChalMemSize);
+    logf_("CHAL", "commitment response queued (%u bytes hashed in %lums)", (unsigned)gChalMemSize, (unsigned long)(millis() - gChalStartMs));
   }
 }
 
@@ -5799,20 +6459,12 @@ static void powTick() {
     int tn = snprintf(tail, sizeof(tail), "%llu", (unsigned long long)gPowNonce);
     uint8_t digest[32];
     // sha256(seed || nonce) computed in two updates
-    mbedtls_sha256_context c;
-    mbedtls_sha256_init(&c);
-#if defined(MBEDTLS_VERSION_NUMBER) && MBEDTLS_VERSION_NUMBER >= 0x03000000
-    mbedtls_sha256_starts(&c, 0);
-    mbedtls_sha256_update(&c, (const uint8_t*)seedN, (size_t)seedLen);
-    mbedtls_sha256_update(&c, (const uint8_t*)tail, (size_t)tn);
-    mbedtls_sha256_finish(&c, digest);
-#else
-    mbedtls_sha256_starts_ret(&c, 0);
-    mbedtls_sha256_update_ret(&c, (const uint8_t*)seedN, (size_t)seedLen);
-    mbedtls_sha256_update_ret(&c, (const uint8_t*)tail, (size_t)tn);
-    mbedtls_sha256_finish_ret(&c, digest);
-#endif
-    mbedtls_sha256_free(&c);
+    McxSha256Ctx c;
+    mcxSha256Init(&c);
+    mcxSha256Update(&c, (const uint8_t*)seedN, (size_t)seedLen);
+    mcxSha256Update(&c, (const uint8_t*)tail, (size_t)tn);
+    mcxSha256Final(&c, digest);
+    ((void)0);
     // check top `diff` bits zero
     int fullBytes = gPowDiff / 8;
     int remBits = gPowDiff % 8;
@@ -6080,6 +6732,7 @@ void loop() {
   wifiWatchdog(now);
   stageDone("ntp");
   ntpWatchdog(now);
+  registerTick(now);
   stageDone("ws-watchdog");
   wsWatchdog(now);
   stageDone("ws-loop");
