@@ -226,6 +226,12 @@ static_assert(MCX_LOOP_STACK_BYTES >= 12288u, "loopTask stack too small for the 
 // The task-watchdog API exists in both Arduino-ESP32 2.x and 3.x. Include its
 // header for both; only the configuration/reconfigure API is version-gated.
 #include <esp_task_wdt.h>
+#if __has_include(<esp_phy_init.h>)
+#include <esp_phy_init.h>
+#define MCX_HAVE_PHY_ERASE 1
+#else
+#define MCX_HAVE_PHY_ERASE 0
+#endif
 #if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
 #include <esp_system.h>
 #endif
@@ -6652,11 +6658,10 @@ void setup() {
   pinMode(MCX_STEP_LED_PIN, OUTPUT);
   digitalWrite(MCX_STEP_LED_PIN, LOW);
   Serial.begin(115200);
-  delay(200);
+  // Let the 3V3 rail settle after USB enumeration / flash reset before the
+  // RF calibration current spike in WiFi start.
+  delay(1000);
   Serial.println();
-  // Diagnostic only, no behaviour change: log how this boot was reset so a
-  // reboot on real hardware can be diagnosed (power brownout vs watchdog
-  // panic vs software restart).
   logf_("BOOT", "reset reason: %s", resetReasonName(esp_reset_reason()));
   identitySelfPrint();
   if (!WIFI_SSID[0] || !WIFI_PASSWORD[0] ||
@@ -6664,40 +6669,29 @@ void setup() {
       strcmp(WIFI_PASSWORD, "CHANGE_ME_WIFI_PASSWORD") == 0 ||
       strcmp(WIFI_SSID, "YOUR WIFI SSID") == 0 ||
       strcmp(WIFI_PASSWORD, "YOUR WIFI PASSWORD") == 0) {
-    logf_("BOOT", "ERROR: set WIFI_SSID and WIFI_PASSWORD in esp_nolib.ino before flashing");
+    logf_("BOOT", "ERROR: set WIFI_SSID and WIFI_PASSWORD in esp.ino before flashing");
     while (true) { delay(1000); }
   }
 
-  uECC_set_rng(mcxUeccRng);
-
-  if (!deriveIdentity(nullptr)) {
-    logf_("BOOT", "identity failure - halt (fix MCX_PRIVKEY_HEX / micro-ecc secp256k1)");
-    while (true) { delay(1000); }
-  }
-
-  mcxWdtInit();
-
-  // local patch: reserve the per-cell maze buffers (dim <= 18) now, while the heap is still one
-  // clean block, instead of growing them with realloc as the maze grows and fragments the heap.
-  if (!ensureMazeCap(18 * 18 * 18) || !ensureBfsCap(18 * 18 * 18))
-    logf_("BOOT", "maze buffer prealloc failed (heap %u)", (unsigned)ESP.getFreeHeap());
-  else
-    logf_("BOOT", "maze buffers preallocated for 5832 cells (heap %u, largest block %u)",
-          (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
-  blockHashSelfTest();
-  mcxWdtFeed();
-
-  // TASK_WDT fix (2026-12-22 real board: hash self-test OK at 4.7s, then
-  // silence until task_wdt at 130.7s, CPU0 wifi / CPU1 IDLE1, no
-  // "connecting" log): loopTask blocked inside the WiFi startup calls
-  // below (WiFi.mode/begin wait on the wifi task's API semaphore; if the
-  // wifi task wedges in PHY/RF calibration the caller waits forever and
-  // the 30s watchdog reboots with no log naming the stage). Run the rest
-  // of setup in a worker task instead: loop() keeps feeding the watchdog,
-  // logs a heartbeat naming the current stage every 5s, and restarts
-  // cleanly if one stage stays stuck >60s. The worker is NOT subscribed
-  // to the task watchdog (only loopTask is), so it may block safely.
-  gSetupStage = "wifi-persistent";
+  // WIFI-MODE WEDGE FIX (2026-12-22 real board, psram=0): the old order
+  // derived identity (NVS), armed the task WDT, preallocated ~35KB of maze
+  // buffers and ran the hash self-test BEFORE WiFi, then called
+  // WiFi.persistent(false) + WiFi.mode(WIFI_STA). Board wedged inside
+  // mode() (stage wifi-mode, heap 152200, never reached begin/connecting).
+  // mode() bundles esp_wifi_init (NVS + buffers + wifi task),
+  // esp_wifi_set_storage(RAM) for persistent(false), netif creation,
+  // esp_wifi_set_mode, protocol checks and esp_wifi_start (PHY/RF
+  // calibration from NVS cal data). New order gives the WiFi driver first
+  // claim on a clean heap and uses the minimal proven Arduino sequence:
+  // erase only the PHY cal namespace (Espressif's documented remedy to
+  // force full calibration; miner key in NVS is untouched), then
+  // WiFi.begin() alone (implicit STA mode/start/connect). Identity, maze
+  // buffers and the rest run after WiFi start has returned. The worker
+  // task + loop() heartbeat/restart guard stay, so a wedge still names
+  // its stage instead of dying in TASK_WDT. Task WDT is armed on
+  // loopTask in loop() once setup completes (mcxWdtInit subscribes the
+  // calling task, so it must not run in the worker).
+  gSetupStage = "wifi-phy-erase";
   gSetupStageMs = millis();
   if (xTaskCreatePinnedToCore(setupWorkerTask, "mcx-setup", 12288, (void*)1, 1,
                               NULL, 1) != pdPASS) {
@@ -6711,26 +6705,54 @@ void setup() {
 static void setupStage(const char* name) {
   gSetupStage = name;
   gSetupStageMs = millis();
-  logf_("BOOT", "setup stage: %s", name);
+  logf_("BOOT", "setup stage: %s (heap %u, largest %u)", name,
+        (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
   Serial.flush();
 }
 
 static void setupWorkerTask(void* arg) {  // arg non-NULL = own task
-  setupStage("wifi-persistent");
-  WiFi.persistent(false);                // credentials stay in RAM
-  setupStage("wifi-mode");
-  WiFi.mode(WIFI_STA);
-  WiFi.setAutoReconnect(false);          // watchdog owns reconnection
+  setupStage("wifi-phy-erase");
+#if MCX_HAVE_PHY_ERASE
+  {
+    esp_err_t e = esp_phy_erase_cal_data_in_nvs();
+    logf_("BOOT", "phy cal erase err=%d (full RF calibration on wifi start)",
+          (int)e);
+    Serial.flush();
+  }
+#endif
+  delay(100);
+  WiFi.setSleep(false);  // pre-start: only sets the ps flag for STA start
   gWifiState = WIFI_ATTEMPT;
   gWifiAttemptMs = millis();
   setupStage("wifi-begin");
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  logf_("WIFI", "connecting to %s ...", WIFI_SSID);
+  logf_("WIFI", "connecting to %s ... (heap %u, largest %u)", WIFI_SSID,
+        (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  Serial.flush();
+  WiFi.setAutoReconnect(false);          // watchdog owns reconnection
+  // Cap TX power after start: calibration already ran, this lowers the
+  // transmit current spikes that brown out weak USB/regulator setups.
+  logf_("WIFI", "tx power cap 15dBm ok=%d", (int)WiFi.setTxPower(WIFI_POWER_15dBm));
 
   setupStage("ntp-config");
   configTime(0, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
   gNtpWaitStartMs = millis();
   gPhase = PH_WIFI;
+
+  setupStage("identity");
+  uECC_set_rng(mcxUeccRng);
+  if (!deriveIdentity(nullptr)) {
+    logf_("BOOT", "identity failure - halt (fix MCX_PRIVKEY_HEX / micro-ecc secp256k1)");
+    while (true) { delay(1000); }
+  }
+
+  setupStage("maze-buffers");
+  if (!ensureMazeCap(18 * 18 * 18) || !ensureBfsCap(18 * 18 * 18))
+    logf_("BOOT", "maze buffer prealloc failed (heap %u)", (unsigned)ESP.getFreeHeap());
+  else
+    logf_("BOOT", "maze buffers preallocated for 5832 cells (heap %u, largest block %u)",
+          (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getMaxAllocHeap());
+  blockHashSelfTest();
 
 #if MCX_HAVE_LLM
   setupStage("llm-init");
@@ -6741,13 +6763,7 @@ static void setupWorkerTask(void* arg) {  // arg non-NULL = own task
 
   setupStage("ws-config");
   webSocket.onEvent(onWsEvent);
-  // Single reconnect mechanism: the LIBRARY owns ordinary retries at
-  // WS_RECONNECT_MIN_MS. The watchdog only handles application-level stalls
-  // (silence/register/maze/await timeouts) via doReconnect()->disconnect().
   webSocket.setReconnectInterval(WS_RECONNECT_MIN_MS);
-  // initial begin happens once in wsEnsureBegun as soon as WiFi is up
-  // (NTP gates nothing: registration proceeds without sync and the node
-  // rejects a wrong clock with registration_failed)
 
   gSetupStage = "done";
   gSetupDone = true;
@@ -6757,7 +6773,12 @@ static void setupWorkerTask(void* arg) {  // arg non-NULL = own task
 }
 
 void loop() {
-  esp_task_wdt_reset();
+  static bool wdtArmed = false;
+  if (gSetupDone && !wdtArmed) {
+    mcxWdtInit();  // subscribes loopTask (calling task)
+    wdtArmed = true;
+  }
+  if (wdtArmed) esp_task_wdt_reset();
   uint32_t now = millis();
   if (!gSetupDone) {
     // Setup worker still running (WiFi start / LLM init may block there).
@@ -6772,7 +6793,10 @@ void loop() {
             (unsigned)ESP.getFreeHeap());
       Serial.flush();
     }
-    if (stageAge > 60000) {
+    const uint32_t stageLimitMs =
+        (strcmp((const char*)gSetupStage, "wifi-begin") == 0 ||
+         strcmp((const char*)gSetupStage, "wifi-phy-erase") == 0) ? 20000u : 60000u;
+    if (stageAge > stageLimitMs) {
       logf_("BOOT", "setup stage %s stuck %lums - restarting "
                     "(check power supply, board flash/PSRAM settings; "
                     "erase flash if PHY calibration NVS is corrupt)",
