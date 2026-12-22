@@ -4226,6 +4226,13 @@ static bool llmInit() {
 #endif
 
   mcxWdtFeed();
+  if ((!modelBase || !tokBase) && !psramFound()) {
+    // No PSRAM: llmPsramAlloc() already refuses model/scratch-sized
+    // allocations, so probing LittleFS here can only hang setup (mount
+    // scan on a wrong/blank partition) for assets that could never load.
+    logf_("LLM", "no PSRAM + no embedded assets - learner only (LittleFS probe skipped)");
+    llmCleanupFailedInit(); return false;
+  }
   if ((!modelBase || !tokBase) && LittleFS.begin(false)) {
     mcxWdtFeed();
     // Never format LittleFS automatically: that could erase model/tokenizer
@@ -6176,6 +6183,8 @@ static void wifiWatchdog(uint32_t now) {
     gWifiAttemptMs = now;
     if (gWsUp) doReconnect("wifi lost");
     mcxWdtFeed();
+    logf_("WIFI", "reconnect: disconnect+begin");
+    Serial.flush();
     WiFi.disconnect();
     mcxWdtFeed();
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
@@ -6185,6 +6194,8 @@ static void wifiWatchdog(uint32_t now) {
   if (gWifiState == WIFI_ATTEMPT) {
     if ((now - gWifiAttemptMs) >= WIFI_CONNECT_TIMEOUT_MS) {
       mcxWdtFeed();
+      logf_("WIFI", "attempt timeout: disconnect");
+      Serial.flush();
       WiFi.disconnect();
       mcxWdtFeed();
       gWifiBackoffMs = (gWifiBackoffMs == 0) ? WS_RECONNECT_MIN_MS : gWifiBackoffMs * 2;
@@ -6200,9 +6211,10 @@ static void wifiWatchdog(uint32_t now) {
     gWifiState = WIFI_ATTEMPT;
     gWifiAttemptMs = now;
     mcxWdtFeed();
+    logf_("WIFI", "retrying connect: begin");
+    Serial.flush();
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
     mcxWdtFeed();
-    logf_("WIFI", "retrying connect");
   }
 }
 
@@ -6629,6 +6641,11 @@ static const char* resetReasonName(esp_reset_reason_t r) {
 
 // local patch (stack): defines getArduinoLoopTaskStackSize(), overriding the core's weak 8 KB one.
 // Kept next to setup(): placed earlier, Arduino's prototype generator treats it as the first function.
+static volatile bool gSetupDone = false;
+static volatile const char* gSetupStage = "boot";
+static volatile uint32_t gSetupStageMs = 0;
+static void setupWorkerTask(void* arg);
+
 SET_LOOP_TASK_STACK_SIZE(MCX_LOOP_STACK_BYTES);
 
 void setup() {
@@ -6670,27 +6687,59 @@ void setup() {
   blockHashSelfTest();
   mcxWdtFeed();
 
+  // TASK_WDT fix (2026-12-22 real board: hash self-test OK at 4.7s, then
+  // silence until task_wdt at 130.7s, CPU0 wifi / CPU1 IDLE1, no
+  // "connecting" log): loopTask blocked inside the WiFi startup calls
+  // below (WiFi.mode/begin wait on the wifi task's API semaphore; if the
+  // wifi task wedges in PHY/RF calibration the caller waits forever and
+  // the 30s watchdog reboots with no log naming the stage). Run the rest
+  // of setup in a worker task instead: loop() keeps feeding the watchdog,
+  // logs a heartbeat naming the current stage every 5s, and restarts
+  // cleanly if one stage stays stuck >60s. The worker is NOT subscribed
+  // to the task watchdog (only loopTask is), so it may block safely.
+  gSetupStage = "wifi-persistent";
+  gSetupStageMs = millis();
+  if (xTaskCreatePinnedToCore(setupWorkerTask, "mcx-setup", 12288, (void*)1, 1,
+                              NULL, 1) != pdPASS) {
+    logf_("BOOT", "setup worker create failed - running setup inline");
+    setupWorkerTask(NULL);
+  }
+}
+
+// Stage marker: printed BEFORE the blocking call (flushed), so the last
+// serial line always names the blocker on real hardware.
+static void setupStage(const char* name) {
+  gSetupStage = name;
+  gSetupStageMs = millis();
+  logf_("BOOT", "setup stage: %s", name);
+  Serial.flush();
+}
+
+static void setupWorkerTask(void* arg) {  // arg non-NULL = own task
+  setupStage("wifi-persistent");
   WiFi.persistent(false);                // credentials stay in RAM
+  setupStage("wifi-mode");
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);          // watchdog owns reconnection
   gWifiState = WIFI_ATTEMPT;
   gWifiAttemptMs = millis();
+  setupStage("wifi-begin");
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  mcxWdtFeed();
   logf_("WIFI", "connecting to %s ...", WIFI_SSID);
 
+  setupStage("ntp-config");
   configTime(0, 0, "pool.ntp.org", "time.google.com", "time.nist.gov");
   gNtpWaitStartMs = millis();
   gPhase = PH_WIFI;
 
 #if MCX_HAVE_LLM
-  mcxWdtFeed();
+  setupStage("llm-init");
   gLlmReady = llmInit();
-  mcxWdtFeed();
 #else
   logf_("LLM", "headers not found - learner-only mode");
 #endif
 
+  setupStage("ws-config");
   webSocket.onEvent(onWsEvent);
   // Single reconnect mechanism: the LIBRARY owns ordinary retries at
   // WS_RECONNECT_MIN_MS. The watchdog only handles application-level stalls
@@ -6700,12 +6749,41 @@ void setup() {
   // (NTP gates nothing: registration proceeds without sync and the node
   // rejects a wrong clock with registration_failed)
 
+  gSetupStage = "done";
+  gSetupDone = true;
   logf_("BOOT", "setup complete");
+  Serial.flush();
+  if (arg) vTaskDelete(NULL);  // inline fallback must not delete loopTask
 }
 
 void loop() {
   esp_task_wdt_reset();
   uint32_t now = millis();
+  if (!gSetupDone) {
+    // Setup worker still running (WiFi start / LLM init may block there).
+    // Feed the watchdog, heartbeat the stage, and restart cleanly if one
+    // stage is wedged >60s instead of dying silently in TASK_WDT.
+    static uint32_t lastSetupLogMs = 0;
+    uint32_t stageAge = now - gSetupStageMs;
+    if (now - lastSetupLogMs >= 5000) {
+      lastSetupLogMs = now;
+      logf_("BOOT", "setup waiting: stage=%s for %lums (heap %u)",
+            gSetupStage, (unsigned long)stageAge,
+            (unsigned)ESP.getFreeHeap());
+      Serial.flush();
+    }
+    if (stageAge > 60000) {
+      logf_("BOOT", "setup stage %s stuck %lums - restarting "
+                    "(check power supply, board flash/PSRAM settings; "
+                    "erase flash if PHY calibration NVS is corrupt)",
+            gSetupStage, (unsigned long)stageAge);
+      Serial.flush();
+      delay(100);
+      ESP.restart();
+    }
+    delay(10);
+    return;
+  }
   const uint32_t loopStartMs = now;
   const char* stage = "wifi";
   uint32_t stageStartMs = now;
