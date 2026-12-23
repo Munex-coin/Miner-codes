@@ -399,8 +399,8 @@ FALLBACK_NODE = "ws://62.83.173.198:8080/ws"
 # Typing r at the startup prompt asks this registry for the best online
 # node; the seed above stays the fallback when it cannot be reached.
 REGISTRY_URL = "https://munex-registry.munex.workers.dev/nodes"
-REGISTRY_FETCH_TIMEOUT = 8.0
-REGISTRY_FETCH_ATTEMPTS = 3
+REGISTRY_FETCH_TIMEOUT = 15.0
+REGISTRY_FETCH_ATTEMPTS = 2
 REGISTRY_PROBE_TIMEOUT = 3.0
 REGISTRY_PROBE_LIMIT = 12
 WS_PATH = "/ws"
