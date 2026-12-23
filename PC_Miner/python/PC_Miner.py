@@ -399,7 +399,8 @@ FALLBACK_NODE = "ws://62.83.173.198:8080/ws"
 # Typing r at the startup prompt asks this registry for the best online
 # node; the seed above stays the fallback when it cannot be reached.
 REGISTRY_URL = "https://munex-registry.munex.workers.dev/nodes"
-REGISTRY_FETCH_TIMEOUT = 5.0
+REGISTRY_FETCH_TIMEOUT = 8.0
+REGISTRY_FETCH_ATTEMPTS = 3
 REGISTRY_PROBE_TIMEOUT = 3.0
 REGISTRY_PROBE_LIMIT = 12
 WS_PATH = "/ws"
@@ -6746,7 +6747,7 @@ def _parse_registry_nodes(payload):
         if online is None:
             status = str(n.get("status") or "").strip().lower()
             online = status in ("online", "up", "ok") if status else True
-        if online is not True:
+        if online is not True or n.get("miner_ready") is False:
             continue
         raw = ""
         for k in ("ws_url", "tunnel_url", "wss_url", "miner_url", "url"):
@@ -6771,9 +6772,13 @@ def _parse_registry_nodes(payload):
             "peers": _registry_int(n, ("peers", "peer_count",
                                        "peers_active")),
             "probed": n.get("probed") is True,
+            "miner_ready": n.get("miner_ready") is True,
+            "score": _registry_int(n, ("score",)),
+            "ping_ms": _registry_int(n, ("ping_ms",)),
         }
-        key = (entry["height"] if entry["height"] is not None else -1,
-               entry["miners"] if entry["miners"] is not None else -1,
+        key = (entry["score"] if entry["score"] is not None else -1,
+               entry["height"] if entry["height"] is not None else -1,
+               -(entry["miners"] if entry["miners"] is not None else 0),
                1 if entry["probed"] else 0,
                entry["peers"] if entry["peers"] is not None else -1)
         entry["rank"] = key
@@ -6786,39 +6791,50 @@ def _parse_registry_nodes(payload):
 
 def _fetch_registry_payload(url=REGISTRY_URL,
                             timeout=REGISTRY_FETCH_TIMEOUT):
-    """GET the registry /nodes JSON. https only (http for a local test
-    registry on loopback); response capped at 1 MB."""
+    """GET registry /nodes JSON with retries. https only (http loopback
+    test registry); response capped at 1 MB. Uses system proxy settings
+    when present instead of bypassing them."""
     from urllib.parse import urlparse
+    import time as _time
     import urllib.request
     u = urlparse(url)
     host = (u.hostname or "").lower()
     if not (u.scheme == "https" and host) and not (
             u.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")):
         raise ValueError("registry URL must be https://")
-    req = urllib.request.Request(
-        url, headers={"Accept": "application/json",
-                      "User-Agent": "Munex-PC-Miner"})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as resp:
-        status = getattr(resp, "status", 200)
-        if status != 200:
-            raise OSError("registry HTTP %s" % status)
-        body = resp.read(1_000_001)
-    if len(body) > 1_000_000:
-        raise ValueError("registry response too large")
-    return json.loads(body.decode("utf-8"))
-
+    last_error = None
+    for attempt in range(REGISTRY_FETCH_ATTEMPTS):
+        try:
+            req = urllib.request.Request(
+                url, headers={"Accept": "application/json",
+                              "User-Agent": "Munex-PC-Miner"})
+            opener = urllib.request.build_opener()
+            with opener.open(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                if status != 200:
+                    raise OSError("registry HTTP %s" % status)
+                body = resp.read(1_000_001)
+            if len(body) > 1_000_000:
+                raise ValueError("registry response too large")
+            return json.loads(body.decode("utf-8"))
+        except Exception as e:
+            last_error = e
+            if attempt + 1 < REGISTRY_FETCH_ATTEMPTS:
+                _time.sleep(0.75 * (attempt + 1))
+    raise last_error
 
 def _probe_node_url(url, timeout=REGISTRY_PROBE_TIMEOUT):
-    """True if a TCP (ws://) or TLS (wss:// tunnel) connection to the
-    node opens. No WebSocket handshake, no registration."""
+    """Ping ms if a TCP (ws://) or TLS (wss:// tunnel) connection to
+    the node opens, else None. No WebSocket handshake/registration."""
     from urllib.parse import urlparse
     writer = None
+    import time as _time
+    started = _time.monotonic()
     try:
         u = urlparse(url)
         host = u.hostname
         if not host:
-            return False
+            return None
         port = u.port or (443 if u.scheme == "wss" else WS_DEFAULT_PORT)
         writer = socket.create_connection((host, port), timeout=timeout)
         writer.settimeout(timeout)
@@ -6826,9 +6842,9 @@ def _probe_node_url(url, timeout=REGISTRY_PROBE_TIMEOUT):
             import ssl
             writer = ssl.create_default_context().wrap_socket(
                 writer, server_hostname=host)
-        return True
+        return max(0, int((_time.monotonic() - started) * 1000))
     except Exception:
-        return False
+        return None
     finally:
         if writer is not None:
             try:
@@ -6860,16 +6876,25 @@ def _choose_registry_node(fetch=None, probe=None):
             reachable = list(pool.map(lambda e: probe(e["url"]), head))
     except Exception:
         reachable = [probe(e["url"]) for e in head]
-    for entry, ok in zip(head, reachable):
-        if ok:
-            bits = []
-            if entry["height"] is not None:
-                bits.append("height %d" % entry["height"])
-            if entry["miners"] is not None:
-                bits.append("%d miners" % entry["miners"])
-            if entry["probed"]:
-                bits.append("probed")
-            return entry["url"], ", ".join(bits) or "online"
+    live = []
+    for entry, ping in zip(head, reachable):
+        if ping is True:
+            ping = entry.get("ping_ms") if entry.get("ping_ms") is not None else 9999
+        if ping is not None and ping is not False:
+            live.append((entry, int(ping)))
+    if live:
+        max_height = max((e["height"] or 0) for e, _ in live)
+        synced = [(e, ping) for e, ping in live if (e["height"] or 0) >= max_height - 2] or live
+        entry, ping = min(synced, key=lambda x: (x[1], x[0]["miners"] or 0, -(x[0]["score"] or 0)))
+        bits = []
+        if entry["height"] is not None:
+            bits.append("height %d" % entry["height"])
+        if entry["miners"] is not None:
+            bits.append("%d miners" % entry["miners"])
+        bits.append("ping %dms" % ping)
+        if entry["probed"]:
+            bits.append("probed")
+        return entry["url"], ", ".join(bits) or "online"
     return FALLBACK_NODE, "no registry node answered a probe"
 
 
