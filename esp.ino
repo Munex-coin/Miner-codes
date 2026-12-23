@@ -3366,6 +3366,9 @@ static char gMinerId[48];
 static bool gPrivFromConfig = false;
 static int64_t  gBalance = -1;
 static uint32_t gLastBalanceMs = 0;
+static uint32_t gMBucketSec[60] = {};
+static uint32_t gMBucketWeight[60] = {};
+static uint32_t gMStartedMs = 0;
 static bool gLlmReady = false;
 #ifdef LED_BUILTIN
 #define MCX_STEP_LED_PIN LED_BUILTIN
@@ -4100,6 +4103,47 @@ static void formatMcx(int64_t sub, char* out, size_t n) {
   snprintf(out, n, "%lld.%06lld MCX", (long long)(sub / 1000000), (long long)(sub % 1000000));
 }
 
+static void noteAcceptedM() {
+  uint32_t now = millis();
+  if (!gMStartedMs) gMStartedMs = now ? now : 1;
+  uint32_t sec = now / 1000;
+  uint32_t idx = sec % 60;
+  if (gMBucketSec[idx] != sec) {
+    gMBucketSec[idx] = sec;
+    gMBucketWeight[idx] = 0;
+  }
+  int dim = gDim > 0 ? gDim : 0;
+  gMBucketWeight[idx] += (uint32_t)(dim * dim);
+}
+static uint32_t mRate() {
+  uint32_t now = millis();
+  uint32_t sec = now / 1000;
+  uint64_t total = 0;
+  for (int i = 0; i < 60; i++) {
+    if (gMBucketWeight[i] && sec >= gMBucketSec[i] && sec - gMBucketSec[i] < 60)
+      total += gMBucketWeight[i];
+  }
+  if (!total) {
+    gMStartedMs = 0;
+    return 0;
+  }
+  uint32_t elapsedMs = gMStartedMs && now >= gMStartedMs ? now - gMStartedMs : 1000;
+  uint32_t seconds = elapsedMs / 1000;
+  if (seconds < 1) seconds = 1;
+  if (seconds > 60) seconds = 60;
+  return (uint32_t)(total / seconds);
+}
+static void formatMRate(char* out, size_t n) {
+  uint32_t rate = mRate();
+  if (rate >= 1000000)
+    snprintf(out, n, "%lu.%02lu MM/s", (unsigned long)(rate / 1000000),
+             (unsigned long)((rate % 1000000) / 10000));
+  else if (rate >= 1000)
+    snprintf(out, n, "%lu.%02lu kM/s", (unsigned long)(rate / 1000),
+             (unsigned long)((rate % 1000) / 10));
+  else
+    snprintf(out, n, "%lu M/s", (unsigned long)rate);
+}
 static void sendBalanceRequest(uint32_t now) {
   if (!gWsUp || !gRegistered) return;
   char out[128];
@@ -4828,6 +4872,7 @@ static void handleMoveAck(JsonDocument& doc) {
   JsonObjectConst st = doc["state"].as<JsonObjectConst>();
 
   if (success) {
+    noteAcceptedM();
     stepLedToggle();
     const bool caught = !st.isNull() && (st["caught"] | false);
     const bool goalMoved = !st.isNull() && (st["goal_moved"] | false);
@@ -5402,8 +5447,10 @@ static void handleMessage(const char* payload, size_t len) {
     gMazeAskDone = false;
     gBalance = (int64_t)(doc["confirmed_balance"] | 0LL);
     char balStr[32];
+    char mStr[24];
     formatMcx(gBalance, balStr, sizeof(balStr));
-    logf_("REG", "registered OK (balance %s)", balStr);
+    formatMRate(mStr, sizeof(mStr));
+    logf_("REG", "registered OK (balance %s | %s)", balStr, mStr);
   } else if (strcmp(type, "registration_failed") == 0) {
     gRegFailStreak++;
     logf_("REG", "FAILED: %s (streak %d, ts=%lld, ntp=%s)", doc["error"] | "?",
@@ -5481,8 +5528,10 @@ static void handleMessage(const char* payload, size_t len) {
     } else {
       gBalance = (int64_t)(doc["balance"] | 0LL);
       char balStr[32];
+      char mStr[24];
       formatMcx(gBalance, balStr, sizeof(balStr));
-      logf_("BAL", "balance = %s", balStr);
+      formatMRate(mStr, sizeof(mStr));
+      logf_("BAL", "balance = %s | %s", balStr, mStr);
     }
   } else if (strcmp(type, "wallet_update") == 0) {
 
@@ -5492,8 +5541,10 @@ static void handleMessage(const char* payload, size_t len) {
     if (bal >= 0 && bal != gBalance) {
       gBalance = bal;
       char balStr[32];
+      char mStr[24];
       formatMcx(gBalance, balStr, sizeof(balStr));
-      logf_("BAL", "balance = %s", balStr);
+      formatMRate(mStr, sizeof(mStr));
+      logf_("BAL", "balance = %s | %s", balStr, mStr);
     }
   } else if (strcmp(type, "slash") == 0) {
 

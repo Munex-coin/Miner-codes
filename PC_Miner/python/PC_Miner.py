@@ -256,7 +256,15 @@ def log(msg, state="info", tag="sys0"):
     fg = {"success": GRN, "info": BLU, "error": RED, "warning": YLW}.get(state, WHT)
     print(f"{_ts()} {BLD}{bg} {tag} {RST}{fg}{msg.strip()}{RST}", flush=True)
 
-def move_log(miner_id, accepted, total, pos, movenonce, computetime, ping, balance, share_type="accept", method=""):
+def format_m_rate(rate):
+    rate = max(0.0, float(rate or 0))
+    if rate >= 1_000_000:
+        return f"{rate/1_000_000:.2f} MM/s"
+    if rate >= 1_000:
+        return f"{rate/1_000:.2f} kM/s"
+    return f"{rate:.0f} M/s"
+
+def move_log(miner_id, accepted, total, pos, movenonce, computetime, ping, balance, share_type="accept", method="", m_rate=0):
     tag = miner_id[-8:]
     if share_type == "accept":
         fg, bg, sym = GRN, BG_G, "accepted"
@@ -277,12 +285,12 @@ def move_log(miner_id, accepted, total, pos, movenonce, computetime, ping, balan
 
     pos_str = f"({pos[0]}, {pos[1]}, {pos[2]})" if pos else "(0, 0, 0)"
     sr = (accepted / total * 100) if total > 0 else 0
-    bal_str = f"{balance/1_000_000:,.1f} MCX"
+    bal_str = f"{balance/1_000_000:,.1f} MCX | {format_m_rate(m_rate)}"
     pace_str = f"{computetime:.1f}s ∙ {ping:.0f}ms"
 
     print(f"{_ts()}  {BLD}{bg} {tag} {RST}  {fg}{BLD}{sym:<8}{RST}  {accepted:>2}/{total:<2} {_c(YLW, f'({sr:.0f}%)')}  {_c(WHT+BLD, f'{pos_str:<12}')}  {_c(CYN, f'nonce:{movenonce:<4}')}  {_c(DIM, pace_str):<16}  {_c(BLU+BLD, bal_str)}", flush=True)
 
-def format_5min_status_box(miner_id, uptime_sec, blocks_mined, mcx_earned_subs, balance_subs, goals_reached, moves_acc, moves_att, walls_solved, maze_size, growthcount, diff, block_id, ping_ms):
+def format_5min_status_box(miner_id, uptime_sec, blocks_mined, mcx_earned_subs, balance_subs, goals_reached, moves_acc, moves_att, walls_solved, maze_size, growthcount, diff, block_id, ping_ms, m_rate=0):
     hrs = int(uptime_sec // 3600)
     mins = int((uptime_sec % 3600) // 60)
     secs = int(uptime_sec % 60)
@@ -301,7 +309,7 @@ def format_5min_status_box(miner_id, uptime_sec, blocks_mined, mcx_earned_subs, 
     l2 = pad_line("  ● Active Uptime:", f"{uptime_str} (Session active)")
     l3 = pad_line("  ● Blocks Mined:", f"{blocks_mined} blocks won")
     l4 = pad_line("  ● MCX Earned:", f"+{earned_mcx:,.6f} MCX ({mcx_earned_subs:,} subs)")
-    l5 = pad_line("  ● Current Balance:", f"{bal_mcx:,.6f} MCX ({balance_subs:,} subs)")
+    l5 = pad_line("  ● Current Balance:", f"{bal_mcx:,.6f} MCX | {format_m_rate(m_rate)}")
     l6 = pad_line("  ● Mazes Completed:", f"{goals_reached} goals reached")
     l7 = pad_line("  ● Move Shares:", f"{moves_acc:,}/{moves_att:,} ({sr:.1f}% efficiency)")
     l8 = pad_line("  ● PoW Wall Solves:", f"{walls_solved} solutions verified")
@@ -323,7 +331,7 @@ def format_5min_status_box(miner_id, uptime_sec, blocks_mined, mcx_earned_subs, 
 {_c(CYN+BLD, '  ╚═════════════════════════════════════════════════════════════════╝')}
 """
 
-def status_report(miner_id, uptime, steps, accepted, total, balance, size, ghost):
+def status_report(miner_id, uptime, steps, accepted, total, balance, size, ghost, m_rate=0):
     tag = miner_id[-8:]
     sr = (accepted / total * 100) if total > 0 else 0
     mins = int(uptime // 60)
@@ -331,7 +339,7 @@ def status_report(miner_id, uptime, steps, accepted, total, balance, size, ghost
     g_pos = f"({ghost[0]},{ghost[1]},{ghost[2]})" if ghost else "none"
     _up = f"{mins}m {secs}s"
     _sz = f"{size}\u00b3"
-    _bal = f"{balance/1_000_000:.1f} MCX"
+    _bal = f"{balance/1_000_000:.1f} MCX | {format_m_rate(m_rate)}"
     print(f"{_ts()} {BLD}{BG_B} {tag} {RST}{BLD} STATUS{RST}"
           f" \u2219 {_c(CYN, _up)} uptime"
           f" \u2219 {steps} steps"
@@ -3762,6 +3770,8 @@ class PCMiner:
         self.total_accepted_moves = 0
         self.total_attempted_moves = 0
         self.total_walls_solved = 0
+        self._m_events = deque()
+        self._m_started = None
         self.initial_balance = None
         self.status_report_task = None
         self._last_logged_block = None
@@ -4090,7 +4100,7 @@ class PCMiner:
             self.registered = True
             self.balance = data.get("confirmed_balance", 0)
             self.difficulty = data.get("difficulty", 1.0)
-            log(f"{_c(GRN, 'Registered')} {self.miner_id[-8:]}  Balance: {_c(YLW, str(self.balance//1_000_000)+' MCX')}  Diff: {_c(CYN, str(self.difficulty))}", "info", "sys0")
+            log(f"{_c(GRN, 'Registered')} {self.miner_id[-8:]}  Balance: {_c(YLW, str(self.balance//1_000_000)+' MCX | '+format_m_rate(self.m_rate()))}  Diff: {_c(CYN, str(self.difficulty))}", "info", "sys0")
             asyncio.create_task(self.fetch_balance())
             self._ever_registered = True
             return True, False
@@ -4191,7 +4201,7 @@ class PCMiner:
                     self.registered = True
                     self.balance = final_data.get("confirmed_balance", 0)
                     self.difficulty = final_data.get("difficulty", 1.0)
-                    log(f"{_c(GRN, 'Registered')}  Balance: {_c(YLW, str(self.balance//1_000_000)+' MCX')}", "info", "sys0")
+                    log(f"{_c(GRN, 'Registered')}  Balance: {_c(YLW, str(self.balance//1_000_000)+' MCX | '+format_m_rate(self.m_rate()))}", "info", "sys0")
                     asyncio.create_task(self.fetch_balance())
                 elif ft == "registration_failed":
                     _err = final_data.get("error", "")
@@ -4242,6 +4252,25 @@ class PCMiner:
             return False, False
         log(f"{_c(RED, 'Unexpected registration response')}", "error", "net0")
         return False, False
+
+    def _note_accepted_m(self):
+        now = time.time()
+        if self._m_started is None:
+            self._m_started = now
+        self._m_events.append((now, max(0, int(self.size or 0)) ** 2))
+        while self._m_events and now - self._m_events[0][0] >= 60:
+            self._m_events.popleft()
+
+    def m_rate(self):
+        now = time.time()
+        while self._m_events and now - self._m_events[0][0] >= 60:
+            self._m_events.popleft()
+        if not self._m_events:
+            self._m_started = None
+            return 0.0
+        elapsed = now - (self._m_started if self._m_started is not None else self._m_events[0][0])
+        seconds = min(60.0, max(1.0, elapsed))
+        return sum(weight for _, weight in self._m_events) / seconds
 
     async def fetch_balance(self):
         if self.ws and self.registered:
@@ -5347,6 +5376,7 @@ class PCMiner:
                     self.steps = step
                     self.accepted += 1
                     self.total_accepted_moves += 1
+                    self._note_accepted_m()
                     consecutive_timeouts = 0
                     self._note_move_accepted()
                     self._note_clean_move()
@@ -5468,7 +5498,7 @@ class PCMiner:
                     computetime = time.time() - (self._last_move_time or time.time())
                     self._last_move_time = time.time()
                     share_type = "goal" if caught else "accept"
-                    move_log(self.miner_id, self.accepted, self.attempts, self.current, self.movenonce, computetime, self.last_ping, self.balance, share_type, method or "?")
+                    move_log(self.miner_id, self.accepted, self.attempts, self.current, self.movenonce, computetime, self.last_ping, self.balance, share_type, method or "?", self.m_rate())
 
                     if self.prev_state is not None:
                         reward = 10.0 if caught else -0.01
@@ -5500,7 +5530,7 @@ class PCMiner:
                         if self._consecutive_wall_hits >= 3:
                             await self._request_state_sync_wait()
                         computetime = time.time() - (self._last_move_time or time.time())
-                        move_log(self.miner_id, self.accepted, self.attempts, self.current, self.movenonce, computetime, self.last_ping, self.balance, "wall", method or "?")
+                        move_log(self.miner_id, self.accepted, self.attempts, self.current, self.movenonce, computetime, self.last_ping, self.balance, "wall", method or "?", self.m_rate())
                         if self.prev_state is not None:
                             ns = extract_dqn_state(self.maze, self.current, self.goal, self.ghost, self.size)
                             self.dqn.remember(self.prev_state, self.prev_action, -5.0, ns, False)
@@ -5520,7 +5550,7 @@ class PCMiner:
                         except (websockets.exceptions.ConnectionClosed, OSError):
                             pass
                         computetime = time.time() - (self._last_move_time or time.time())
-                        move_log(self.miner_id, self.accepted, self.attempts, self.current, self.movenonce, computetime, self.last_ping, self.balance, "reject", method or "?")
+                        move_log(self.miner_id, self.accepted, self.attempts, self.current, self.movenonce, computetime, self.last_ping, self.balance, "reject", method or "?", self.m_rate())
                     elif "nonce" in msg_lower:
                         log(f"Nonce mismatch: {rejection_reason} — resyncing", "warning", "pog0")
                         # NONCE-DESYNC-1: adopt the node's authoritative
@@ -5542,7 +5572,7 @@ class PCMiner:
                         except (websockets.exceptions.ConnectionClosed, OSError):
                             pass
                         computetime = time.time() - (self._last_move_time or time.time())
-                        move_log(self.miner_id, self.accepted, self.attempts, self.current, self.movenonce, computetime, self.last_ping, self.balance, "reject", method or "?")
+                        move_log(self.miner_id, self.accepted, self.attempts, self.current, self.movenonce, computetime, self.last_ping, self.balance, "reject", method or "?", self.m_rate())
                     else:
                         log(f"Rejected: {rejection_reason}", "warning", "pog0")
                         # BUSY-BACKOFF-1: on "busy, retry", pause before
@@ -5562,7 +5592,7 @@ class PCMiner:
                         # mildly so unknown-error loops self-throttle.
                         self._note_move_rejected()
                         computetime = time.time() - (self._last_move_time or time.time())
-                        move_log(self.miner_id, self.accepted, self.attempts, self.current, self.movenonce, computetime, self.last_ping, self.balance, "reject", method or "?")
+                        move_log(self.miner_id, self.accepted, self.attempts, self.current, self.movenonce, computetime, self.last_ping, self.balance, "reject", method or "?", self.m_rate())
                         # sig or nonce mismatch, resync right away
                         if "signature" in str(rejection_reason).lower() or "nonce" in str(rejection_reason).lower():
                             await self._request_state_sync_wait()
@@ -6124,7 +6154,7 @@ class PCMiner:
             if self.initial_balance is None:
                 self.initial_balance = self.balance
             if self.balance != old:
-                log(f"Balance updated: {_c(YLW, f'{self.balance/1_000_000:,.6f} MCX')}", "info", "sys0")
+                log(f"Balance updated: {_c(YLW, f'{self.balance/1_000_000:,.6f} MCX | {format_m_rate(self.m_rate())}')}", "info", "sys0")
 
         elif msg_type == "block_height_update":
             h = data.get("height")
@@ -6280,7 +6310,8 @@ class PCMiner:
             self.growthcount,
             self.difficulty,
             self.block_id,
-            self.last_ping
+            self.last_ping,
+            self.m_rate()
         )
         print(box, flush=True)
 
