@@ -9,4 +9,5 @@
 
 FALLBACK_NODES = [
     "62.83.173.198",
+    "munexseed.duckdns.org",
 ]
