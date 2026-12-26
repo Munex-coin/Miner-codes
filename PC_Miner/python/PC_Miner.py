@@ -403,6 +403,11 @@ REGISTRY_FETCH_TIMEOUT = 15.0
 REGISTRY_FETCH_ATTEMPTS = 2
 REGISTRY_PROBE_TIMEOUT = 3.0
 REGISTRY_PROBE_LIMIT = 12
+# Load balancing: a node at/above this many miners is "full"; new miners
+# prefer any other miner-ready node. If every node is full (or the
+# registry is unreachable) the least-loaded/seed fallback is used --
+# never no node. Existing miners are not moved.
+NODE_MINER_CAP = 40
 WS_PATH = "/ws"
 WS_DEFAULT_PORT = 8080
 
@@ -3939,7 +3944,11 @@ class PCMiner:
                                                 open_timeout=30, close_timeout=20, max_size=2**24)
             self.node_url = url
             self.reconn_attempts = 0
-            # RECONNECT-RACE-1: fresh socket — no stale move loop may use it.
+            # AUTH-RACE-1: fresh socket is unauthenticated. Stale
+            # registered/round_active let keepalive restart nav and
+            # send pre-auth moves during memory challenge.
+            self.registered = False
+            self.round_active = False
             self._stop_navigate("connect")
             log(f"{_c(GRN, 'Connected')} to {_c(CYN, url)} (miner {self.miner_id[-8:]})", "info", "net0")
             self.last_ping = (time.time() - start) * 1000
@@ -4007,7 +4016,8 @@ class PCMiner:
         # and its maze, and collides with a live base holder if one
         # exists. (R17's climb concern is answered by the bump path,
         # not by the reset.)
-        # RECONNECT-RACE-1: no move loop may run while (re)authenticating.
+        self.registered = False
+        self.round_active = False
         self._stop_navigate("register")
         # POLISH-5: retry the base id once before bumping to _2.
         # The node rejects a re-register as "already connected"
@@ -4247,6 +4257,13 @@ class PCMiner:
                         self._id_suffix = 1
                         self._ever_registered = False
                         return await self._register_once()
+                    _em = str(final_data.get('message') or '')
+                    if final_data.get('code') in ('auth_pending','auth_required') or 'Not authenticated as miner' in _em:
+                        # AUTH-RACE-1: stale nav/heartbeat pre-auth send
+                        # interleaved before registered; challenge still
+                        # valid, keep waiting instead of failing register.
+                        log("Pre-auth send rejected during registration — waiting for registered", "warning", "net0")
+                        continue
                     log(f"{_c(RED, 'NODE ERROR')}: {final_data.get('message')}", "error", "net0")
                     return False, False
             log(f"{_c(RED, 'Registration failed')}: no maze_init after registered", "error", "net0")
@@ -6774,9 +6791,13 @@ def _parse_registry_nodes(payload):
             "probed": n.get("probed") is True,
             "miner_ready": n.get("miner_ready") is True,
             "score": _registry_int(n, ("score",)),
+            "full": n.get("full") is True,
             "ping_ms": _registry_int(n, ("ping_ms",)),
         }
-        key = (entry["score"] if entry["score"] is not None else -1,
+        _miners = entry["miners"] if entry["miners"] is not None else 0
+        entry["full"] = entry["full"] or _miners >= NODE_MINER_CAP
+        key = (0 if entry["full"] else 1,
+               entry["score"] if entry["score"] is not None else -1,
                entry["height"] if entry["height"] is not None else -1,
                -(entry["miners"] if entry["miners"] is not None else 0),
                1 if entry["probed"] else 0,
@@ -6884,8 +6905,13 @@ def _choose_registry_node(fetch=None, probe=None):
             live.append((entry, int(ping)))
     if live:
         max_height = max((e["height"] or 0) for e, _ in live)
-        synced = [(e, ping) for e, ping in live if (e["height"] or 0) >= max_height - 2] or live
-        entry, ping = min(synced, key=lambda x: (x[1], x[0]["miners"] or 0, -(x[0]["score"] or 0)))
+        synced = [(e, ping) for e, ping in live if (e["height"] or 0) >= max_height - 15] or live  # heartbeat stats lag ~5min
+        not_full = [(e, ping) for e, ping in synced if not e.get("full")]
+        if not_full:
+            entry, ping = min(not_full, key=lambda x: (x[1], x[0]["miners"] or 0, -(x[0]["score"] or 0)))
+        else:
+            # Every reachable node is full: least-loaded wins, never stall.
+            entry, ping = min(synced, key=lambda x: (x[0]["miners"] or 0, x[1], -(x[0]["score"] or 0)))
         bits = []
         if entry["height"] is not None:
             bits.append("height %d" % entry["height"])
