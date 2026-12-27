@@ -376,6 +376,7 @@ DEFAULT_SETTINGS = {
     "pqc_priv": "",
     "model_format": "json",
     "node_url": "",
+    "node_mode": "",
     "bootstrap_nodes": [
         "ws://62.83.173.198:8080/ws",
     ],
@@ -412,6 +413,21 @@ REGISTRY_PROBE_LIMIT = 12
 # registry is unreachable) the least-loaded/seed fallback is used --
 # never no node. Existing miners are not moved.
 NODE_MINER_CAP = 40
+# REROUTE-1: mid-session load reroute (registry/auto mode only; an
+# explicit d / typed node / --node is pinned and never moved). The
+# registry heartbeat lags ~5 min, so check no faster than that. Move
+# only when the current node is at/over cap on REROUTE_OVER_CHECKS
+# consecutive checks AND another miner-ready node within
+# REROUTE_TIP_WINDOW blocks of the tip has at most
+# REROUTE_TARGET_MAX_MINERS miners (hysteresis margin under cap, so
+# miners do not flap between two near-full nodes), at most once per
+# REROUTE_COOLDOWN_S. No eligible target = stay put, never stall.
+REROUTE_CHECK_INTERVAL_S = 300.0
+REROUTE_TARGET_MAX_MINERS = 30
+REROUTE_OVER_CHECKS = 2
+REROUTE_COOLDOWN_S = 1800.0
+REROUTE_TIP_WINDOW = 20
+REROUTE_FETCH_TIMEOUT_S = 6.0
 WS_PATH = "/ws"
 WS_DEFAULT_PORT = 8080
 
@@ -3691,7 +3707,8 @@ def make_agent(model_format="json", threads=None):
 class PCMiner:
     def __init__(self, wallet, privkey, miner_id=None, node_url=None, core_suffix="",
                  mazepriv=None, mazepub=None, pqc_pub=None, pqc_priv=None, model_format="json",
-                 cpu_percent=None, proc_workers=None, max_maze_size=0, local_gen=True):
+                 cpu_percent=None, proc_workers=None, max_maze_size=0, local_gen=True,
+                 node_mode="auto"):
         self.wallet = wallet
         self.privkey = privkey
         self.pubkey = pubkey_from_priv(privkey)
@@ -3741,6 +3758,16 @@ class PCMiner:
         # candidate list is exhausted.
         self._session_dropped = False
         self._discovery_force_refresh = False
+        # REROUTE-1: pinned miners are never moved; registry/auto
+        # miners re-check the registry and move off a full node.
+        self.node_mode = node_mode if node_mode in ("pinned", "registry", "auto") else "auto"
+        self._reroute_task = None
+        self._reroute_over_streak = 0
+        self._reroute_streak_target = None
+        self._reroute_last_move = 0.0
+        self._rerouted_at = 0.0
+        self._reroute_inuse_retries = 0
+        self._skip_drop_reroute = False
         self.ws = None
         self.registered = False
         self.balance = 0
@@ -4032,15 +4059,22 @@ class PCMiner:
         # a suffixed id bumps at once, and a genuine second device
         # still gets _2 after one retry. A successful registration
         # resets the reconnect backoff (POLISH-4).
-        for _attempt in (0, 1):
+        # REROUTE-1: right after a voluntary move the old node may
+        # still hold this miner_id briefly; retry the same id (same
+        # maze) longer instead of bumping to a fresh identity/maze.
+        _recent_reroute = (time.time() - getattr(self, "_rerouted_at", 0.0)) < 300.0
+        _max_attempts = 5 if _recent_reroute else 2
+        for _attempt in range(_max_attempts):
             _ok, _already = await self._register_once()
             if _ok:
                 self._backoff_n = 0
+                self._reroute_inuse_retries = 0
                 return True
-            if not _already or _attempt == 1 or self.miner_id != self._base_miner_id:
+            if not _already or _attempt == _max_attempts - 1 or self.miner_id != self._base_miner_id:
                 break
-            log(f"miner_id {self.miner_id[-8:]} still held by a stale socket — retrying base id once after 2 s", "warning", "net0")
-            await asyncio.sleep(2)
+            _wait = 2 if _attempt == 0 else min(15, 5 * _attempt)
+            log(f"miner_id {self.miner_id[-8:]} still held by a stale socket — retrying base id after {_wait} s", "warning", "net0")
+            await asyncio.sleep(_wait)
         if _already:
             self._bump_miner_id()
         return False
@@ -4231,6 +4265,18 @@ class PCMiner:
                         self._reg_busy = True
                         await asyncio.sleep(_w)
                         return False, False
+                    if "Maze already in use" in _err_msg and \
+                            (time.time() - getattr(self, "_rerouted_at", 0.0)) < 300.0 and \
+                            getattr(self, "_reroute_inuse_retries", 0) < 4:
+                        # REROUTE-1: we just moved nodes with this
+                        # same maze key; the old session may not have
+                        # expired on the new node's view yet. Wait and
+                        # retry the SAME key (same maze/growth) before
+                        # the rotate-to-fresh-maze path below.
+                        self._reroute_inuse_retries += 1
+                        log(f"Maze already in use right after reroute — waiting 15 s and retrying same maze key ({self._reroute_inuse_retries}/4)", "warning", "net0")
+                        await asyncio.sleep(15)
+                        return await self._register_once()
                     if "Maze already in use" in _err_msg:
                         # R24: this maze key is already owned by a
                         # different connected miner on this wallet.
@@ -5038,6 +5084,147 @@ class PCMiner:
             await self._navigate_loop()
         except Exception as e:
             log(f"{_c(RED, 'Navigate crashed')}: {e}", "error", "pog0")
+
+    async def _reroute_entries(self, fetch=None):
+        """Registry entries via a thread (bounded fetch), or raise."""
+        fetch = fetch or (lambda: _fetch_registry_payload(
+            timeout=REROUTE_FETCH_TIMEOUT_S, attempts=1))
+        payload = await asyncio.wait_for(
+            asyncio.to_thread(fetch), timeout=REROUTE_FETCH_TIMEOUT_S + 5.0)
+        return _parse_registry_nodes(payload)
+
+    async def _reroute_check_once(self, fetch=None, probe=None, now=None):
+        """One mid-session load check. Returns a short action string.
+
+        Moves only on REROUTE_OVER_CHECKS consecutive over-cap checks
+        naming the same roomy target, outside the cooldown, after the
+        target answers a probe and no move ack is in flight. The move
+        itself is a clean disconnect; run() reconnects to the new
+        node_url and re-registers with the same maze key, so maze
+        growth/identity carry over via chain state + resync."""
+        now = time.time() if now is None else now
+        if getattr(self, "node_mode", "auto") == "pinned":
+            return "pinned"
+        if not self.registered or not _ws_is_open(self.ws):
+            return "not-registered"
+        if now - getattr(self, "_reroute_last_move", 0.0) < REROUTE_COOLDOWN_S:
+            return "cooldown"
+        try:
+            entries = await self._reroute_entries(fetch)
+        except Exception as e:
+            return "registry-error:%s" % type(e).__name__
+        target, reason = _reroute_target(entries, self.node_url)
+        if target is None:
+            self._reroute_over_streak = 0
+            self._reroute_streak_target = None
+            return "stay:" + reason
+        if self._reroute_streak_target == target["url"]:
+            self._reroute_over_streak += 1
+        else:
+            self._reroute_streak_target = target["url"]
+            self._reroute_over_streak = 1
+        if self._reroute_over_streak < REROUTE_OVER_CHECKS:
+            return "over-%d:%s" % (self._reroute_over_streak, reason)
+        probe = probe or _probe_node_url
+        try:
+            ping = await asyncio.wait_for(
+                asyncio.to_thread(probe, target["url"]),
+                timeout=REGISTRY_PROBE_TIMEOUT + 2.0)
+        except Exception:
+            ping = None
+        if ping is None or ping is False:
+            self._reroute_over_streak = 0
+            self._reroute_streak_target = None
+            return "target-dead"
+        # Let an in-flight move ack land first (bounded; mining and
+        # the ack wait run on other tasks meanwhile).
+        for _ in range(60):
+            _pa = getattr(self, "pending_ack", None)
+            if _pa is None or _pa.done():
+                break
+            await asyncio.sleep(0.5)
+        else:
+            return "defer-pending-ack"
+        if not self.registered or not _ws_is_open(self.ws):
+            return "not-registered"
+        _old = self.node_url
+        log(f"[REROUTE] {reason}; moving to {target['url']} "
+            f"({target.get('miners')} miners, height {target.get('height')}) "
+            f"from {_old} — same maze key, re-register + resync", "warning", "net0")
+        self._reroute_over_streak = 0
+        self._reroute_streak_target = None
+        self._reroute_last_move = now
+        self._rerouted_at = now
+        self._reroute_inuse_retries = 0
+        self.node_url = target["url"]
+        if self.node_mode == "registry":
+            try:
+                _st = load_settings()
+                _save_node_url(_st, target["url"], mode="registry")
+            except Exception:
+                pass
+        self._skip_drop_reroute = True
+        self._session_dropped = True
+        self.registered = False
+        self.round_active = False
+        await self.disconnect()
+        return "moved:" + target["url"]
+
+    async def _reroute_on_drop(self, fetch=None, probe=None, now=None):
+        """Re-query the registry after a disconnect/degrade and pick a
+        less-loaded node when the current one is full/gone. Bounded;
+        any failure keeps the current node (never stall)."""
+        now = time.time() if now is None else now
+        if getattr(self, "node_mode", "auto") == "pinned":
+            return "pinned"
+        try:
+            entries = await self._reroute_entries(fetch)
+        except Exception as e:
+            return "registry-error:%s" % type(e).__name__
+        if not entries:
+            return "stay:no registry nodes"
+        target, reason = _drop_reroute_target(entries, self.node_url)
+        if target is None:
+            return "stay:" + reason
+        probe = probe or _probe_node_url
+        try:
+            ping = await asyncio.wait_for(
+                asyncio.to_thread(probe, target["url"]),
+                timeout=REGISTRY_PROBE_TIMEOUT + 2.0)
+        except Exception:
+            ping = None
+        if ping is None or ping is False:
+            return "target-dead"
+        log(f"[REROUTE] reconnect: {reason}; using {target['url']} "
+            f"({target.get('miners')} miners) instead of {self.node_url}",
+            "warning", "net0")
+        self.node_url = target["url"]
+        self._reroute_last_move = now
+        self._rerouted_at = now
+        self._reroute_inuse_retries = 0
+        if self.node_mode == "registry":
+            try:
+                _st = load_settings()
+                _save_node_url(_st, target["url"], mode="registry")
+            except Exception:
+                pass
+        return "moved:" + target["url"]
+
+    async def _reroute_monitor(self):
+        if getattr(self, "node_mode", "auto") == "pinned":
+            return
+        while self.running:
+            await asyncio.sleep(REROUTE_CHECK_INTERVAL_S)
+            if not self.running:
+                break
+            try:
+                _action = await self._reroute_check_once()
+                if not _action.startswith(("stay:", "not-registered", "cooldown")):
+                    log(f"[REROUTE] check: {_action}", "info", "net0")
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                log(f"[REROUTE] check failed ({type(e).__name__}: {e}); staying", "warning", "net0")
 
     async def _recovery_reconnect(self):
         """R35 M2: reconnect + re-register after a persistent stall.
@@ -6459,9 +6646,29 @@ class PCMiner:
         self.keepalive_task = asyncio.create_task(self.keepalive_monitor())
         self.status_report_task = asyncio.create_task(self.status_report_loop())
         self._cpu_task = asyncio.create_task(self._cpu_governor_loop())
+        if getattr(self, "node_mode", "auto") != "pinned":
+            self._reroute_task = asyncio.create_task(self._reroute_monitor())
+            log(f"Node mode {self.node_mode}: will reroute off a node at/over {NODE_MINER_CAP} miners to a roomier registry node", "info", "net0")
+        else:
+            log("Node mode pinned: staying on the chosen node even if it fills up", "info", "net0")
 
         while self.running:
             if not self.node_url:
+                if getattr(self, "node_mode", "auto") != "pinned":
+                    # Candidates exhausted: ask the registry again
+                    # (bounded) before falling back to the saved list.
+                    try:
+                        _url, _detail = await asyncio.wait_for(
+                            asyncio.to_thread(
+                                lambda: _choose_registry_node(fetch=lambda: _fetch_registry_payload(
+                                    timeout=REROUTE_FETCH_TIMEOUT_S, attempts=1))),
+                            timeout=REROUTE_FETCH_TIMEOUT_S + 10.0)
+                        self.node_url = _url
+                        self._rerouted_at = time.time()
+                        log(f"[REROUTE] registry pick after candidate exhaustion: {_url} ({_detail})", "warning", "net0")
+                        continue
+                    except Exception:
+                        pass
                 nodes = await discover_nodes(load_settings(), force_refresh=self._discovery_force_refresh)
                 self._discovery_force_refresh = False
                 if not nodes:
@@ -6516,6 +6723,13 @@ class PCMiner:
             # deque holds the other candidates.
             if self.node_url and getattr(self, "_session_dropped", False):
                 self._session_dropped = False
+                if getattr(self, "_skip_drop_reroute", False):
+                    self._skip_drop_reroute = False
+                elif getattr(self, "node_mode", "auto") != "pinned":
+                    try:
+                        await self._reroute_on_drop()
+                    except Exception:
+                        pass
                 _fresh = await discover_nodes(load_settings())
                 if _fresh:
                     _cur = self.node_url
@@ -6638,6 +6852,7 @@ class PCMiner:
     async def stop(self):
         self.running = False
         for task in (self.nav_task, self.heartbeat_task, self.balance_task, self.keepalive_task,
+                     getattr(self, "_reroute_task", None),
                      getattr(self, "_cpu_task", None), getattr(self, "_pool_task", None)):
             if task and not task.done():
                 task.cancel()
@@ -6751,9 +6966,11 @@ def _split_host_port(authority, required_port=False):
     return host, port, None
 
 
-def _save_node_url(settings, url):
+def _save_node_url(settings, url, mode=None):
     """Persist node_url exactly like the --node flag path does."""
     settings["node_url"] = url
+    if mode:
+        settings["node_mode"] = mode
     if not isinstance(settings.get("privkey"), dict):
         settings.pop("privkey", None)
     save_settings(settings)
@@ -6819,6 +7036,7 @@ def _parse_registry_nodes(payload):
             "score": _registry_int(n, ("score",)),
             "full": n.get("full") is True,
             "ping_ms": _registry_int(n, ("ping_ms",)),
+            "host": str(n.get("ip") or n.get("host") or "").strip().lower(),
         }
         _miners = entry["miners"] if entry["miners"] is not None else 0
         entry["full"] = entry["full"] or _miners >= NODE_MINER_CAP
@@ -6837,7 +7055,7 @@ def _parse_registry_nodes(payload):
 
 
 def _fetch_registry_payload(url=REGISTRY_URL,
-                            timeout=REGISTRY_FETCH_TIMEOUT):
+                            timeout=REGISTRY_FETCH_TIMEOUT, attempts=None):
     """GET registry /nodes JSON with retries. https only (http loopback
     test registry); response capped at 1 MB. Uses system proxy settings
     when present instead of bypassing them."""
@@ -6850,7 +7068,8 @@ def _fetch_registry_payload(url=REGISTRY_URL,
             u.scheme == "http" and host in ("localhost", "127.0.0.1", "::1")):
         raise ValueError("registry URL must be https://")
     last_error = None
-    for attempt in range(REGISTRY_FETCH_ATTEMPTS):
+    _attempts = REGISTRY_FETCH_ATTEMPTS if attempts is None else max(1, int(attempts))
+    for attempt in range(_attempts):
         try:
             req = urllib.request.Request(
                 url, headers={"Accept": "application/json",
@@ -6866,7 +7085,7 @@ def _fetch_registry_payload(url=REGISTRY_URL,
             return json.loads(body.decode("utf-8"))
         except Exception as e:
             last_error = e
-            if attempt + 1 < REGISTRY_FETCH_ATTEMPTS:
+            if attempt + 1 < _attempts:
                 _time.sleep(0.75 * (attempt + 1))
     raise last_error
 
@@ -6931,7 +7150,7 @@ def _choose_registry_node(fetch=None, probe=None):
             live.append((entry, int(ping)))
     if live:
         max_height = max((e["height"] or 0) for e, _ in live)
-        synced = [(e, ping) for e, ping in live if (e["height"] or 0) >= max_height - 15] or live  # heartbeat stats lag ~5min
+        synced = [(e, ping) for e, ping in live if (e["height"] or 0) >= max_height - REROUTE_TIP_WINDOW] or live  # heartbeat stats lag ~5min
         not_full = [(e, ping) for e, ping in synced if not e.get("full")]
         if not_full:
             entry, ping = min(not_full, key=lambda x: (x[1], x[0]["miners"] or 0, -(x[0]["score"] or 0)))
@@ -6950,6 +7169,110 @@ def _choose_registry_node(fetch=None, probe=None):
     return FALLBACK_NODE, "no registry node answered a probe"
 
 
+def _entry_for_url(entries, url):
+    """Registry entry for the node we are connected to, or None.
+
+    Matches the normalized ws URL, or the bare host (a tunnel URL for
+    the same node will not match either; unknown current node means
+    no voluntary move, only the on-drop pick below)."""
+    if not url:
+        return None
+    kind, norm = _normalize_node_input(str(url))
+    if kind != "url":
+        return None
+    for e in entries:
+        if e.get("url") == norm:
+            return e
+    from urllib.parse import urlparse
+    host = (urlparse(norm).hostname or "").lower()
+    if host:
+        for e in entries:
+            if e.get("host") and e["host"] == host:
+                return e
+    return None
+
+
+def _reroute_candidates(entries, current):
+    """Non-full, roomy, near-tip entries other than current, best first."""
+    heights = [e["height"] for e in entries if e.get("height") is not None]
+    tip = max(heights) if heights else None
+    out = []
+    for e in entries:
+        if current is not None and e.get("url") == current.get("url"):
+            continue
+        miners = e.get("miners")
+        if e.get("full") or miners is None or miners > REROUTE_TARGET_MAX_MINERS:
+            continue
+        if tip is not None and e.get("height") is not None \
+                and e["height"] < tip - REROUTE_TIP_WINDOW:
+            continue
+        out.append(e)
+    out.sort(key=lambda e: (e["miners"], e.get("ping_ms") or 9999,
+                            -(e.get("score") or 0), e["url"]))
+    return out
+
+
+def _reroute_target(entries, current_url):
+    """(target_entry, reason) for a voluntary mid-session move.
+
+    Target is None unless the current node is at/over cap and a roomy
+    near-tip alternative exists. All-full / no-room / unknown current
+    all stay put: connected miners are never kicked into a stall."""
+    cur = _entry_for_url(entries, current_url)
+    if cur is None:
+        return None, "current node not in registry"
+    miners = cur.get("miners")
+    if not cur.get("full") and (miners is None or miners < NODE_MINER_CAP):
+        return None, "current node %s miners, under cap %d" % (
+            miners, NODE_MINER_CAP)
+    cands = _reroute_candidates(entries, cur)
+    if not cands:
+        return None, "current node full (%s miners) but no roomy node" % miners
+    return cands[0], "current node full (%s miners)" % miners
+
+
+def _drop_reroute_target(entries, current_url):
+    """(target_entry, reason) after a disconnect/degrade.
+
+    Stay on the current node if it is still listed non-full and near
+    the tip (no flapping to a marginally emptier node). Otherwise pick
+    the roomiest non-full near-tip node; if every node is full pick
+    the least-loaded one only when it is emptier than current, else
+    stay. Never returns the current node itself."""
+    cur = _entry_for_url(entries, current_url)
+    heights = [e["height"] for e in entries if e.get("height") is not None]
+    tip = max(heights) if heights else None
+    if cur is not None and not cur.get("full") \
+            and (cur.get("miners") is None or cur["miners"] < NODE_MINER_CAP) \
+            and (tip is None or cur.get("height") is None
+                 or cur["height"] >= tip - REROUTE_TIP_WINDOW):
+        return None, "current node still non-full, staying"
+    cands = _reroute_candidates(entries, cur)
+    if cands:
+        return cands[0], "current node full/gone, roomy node available"
+    others = [e for e in entries
+              if cur is None or e.get("url") != cur.get("url")]
+    if not others:
+        return None, "no other node"
+    least = min(others, key=lambda e: (e.get("miners") if e.get("miners") is not None else 9999,
+                                       e.get("ping_ms") or 9999, e["url"]))
+    if cur is not None and cur.get("miners") is not None \
+            and (least.get("miners") is None or least["miners"] >= cur["miners"]):
+        return None, "all nodes full, current is least-loaded"
+    return least, "all nodes full, least-loaded other node"
+
+
+def _node_mode(settings):
+    """pinned (explicit d/typed/--node: never reroute), registry
+    (typed r), or auto (no explicit choice). Settings written before
+    node_mode existed: a saved node_url counts as pinned, none as
+    auto, so nobody is moved off a node they chose by hand."""
+    mode = str((settings or {}).get("node_mode") or "").strip().lower()
+    if mode in ("pinned", "registry", "auto"):
+        return mode
+    return "pinned" if str((settings or {}).get("node_url") or "").strip() else "auto"
+
+
 def _prompt_node_url(settings):
     """Ask which node to use, interactive terminals only.
 
@@ -6959,12 +7282,14 @@ def _prompt_node_url(settings):
     picks the best online node from the registry (seed fallback) and
     saves it. Typing "auto" clears the saved node and returns to the
     node_list.py fallback (seed node by default).
-    Non-TTY stdin (pipes, automation) never prompts and never stalls."""
+    Non-TTY stdin (pipes, automation) never prompts and never stalls.
+    Returns the chosen kind ("keep"/"default"/"registry"/"auto"/"url")
+    or None when no prompt ran."""
     try:
         if not sys.stdin.isatty():
-            return
+            return None
     except Exception:
-        return
+        return None
     current = (settings.get("node_url") or "").strip()
     shown = current if current else "auto (node_list.py fallback, seed 62.83.173.198 first)"
     print(f"\n{_c(CYN, 'Which node should this miner use?')}{RST}")
@@ -6973,38 +7298,39 @@ def _prompt_node_url(settings):
     print("  (example: 216.82.17.91  or  ws://216.82.17.91:8080/ws  or a wss:// tunnel link),")
     print("  [input d = default seed node 62.83.173.198]")
     print("  [input r = registry: best online node, seed fallback]")
-    print("  or type auto to clear the saved node and use the node_list.py fallback.")
+    print("  or type auto to clear the saved node and use the registry best (seed fallback).")
+    print("  d / a typed node pins that node; r / auto reroute to a less-loaded node if yours fills up.")
     while True:
         try:
             ans = input(f"{_c(CYN, 'Node IP/host/URL [d = default seed 62.83.173.198, r = registry, Enter = keep current]: ')}{RST}")
         except (EOFError, KeyboardInterrupt):
             print(f"  Keeping current node: {_c(CYN, shown)}{RST}")
-            return
+            return "keep"
         kind, value = _normalize_node_input(ans)
         if kind == "keep":
             print(f"  Keeping current node: {_c(CYN, shown)}{RST}")
-            return
+            return "keep"
         if kind == "default":
-            _save_node_url(settings, value)
+            _save_node_url(settings, value, mode="pinned")
             print(f"  Using default seed node: {_c(CYN, value)}{RST} (saved for next time)")
-            return
+            return "default"
         if kind == "registry":
             print("  Asking the registry for the best online node...")
             url, detail = _choose_registry_node()
-            _save_node_url(settings, url)
+            _save_node_url(settings, url, mode="registry")
             if url == FALLBACK_NODE and detail.startswith(("registry", "no registry")):
                 print(f"  {_c(YLW, detail + ' - using default seed node:')}{RST} {_c(CYN, url)}{RST} (saved for next time)")
             else:
                 print(f"  Using registry node: {_c(CYN, url)}{RST} ({detail}; saved for next time)")
-            return
+            return "registry"
         if kind == "auto":
-            _save_node_url(settings, "")
-            print(f"  Saved node cleared. Using {_c(CYN, 'auto (node_list.py fallback)')}{RST}")
-            return
+            _save_node_url(settings, "", mode="auto")
+            print(f"  Saved node cleared. Using {_c(CYN, 'auto (registry best, seed fallback)')}{RST}")
+            return "auto"
         if kind == "url":
-            _save_node_url(settings, value)
+            _save_node_url(settings, value, mode="pinned")
             print(f"  Using node: {_c(CYN, value)}{RST} (saved for next time)")
-            return
+            return "url"
         print(f"{_c(RED, '  Not a valid node: ' + value + '.')}{RST} "
               f"Try an IP like 216.82.17.91, a ws:// or wss:// URL, d for default seed 62.83.173.198, r for the registry, auto, or Enter to keep current.")
 
@@ -7175,16 +7501,33 @@ async def main():
     model_format = settings.get("model_format", "json")
     core_suffix = settings.get("core_suffix", "genius")
 
+    _prompt_kind = None
     if args.node:
-        # Existing behaviour exactly: value saved as given, no prompt.
-        _save_node_url(settings, args.node)
+        # Explicit --node pins that node: never rerouted away.
+        _save_node_url(settings, args.node, mode="pinned")
     else:
         # No --node flag: ask which node to use (interactive only;
         # blank keeps saved/auto, auto clears the saved node).
-        _prompt_node_url(settings)
+        _prompt_kind = _prompt_node_url(settings)
+
+    _mode = "pinned" if args.node else _node_mode(settings)
+    _session_node = args.node or settings.get("node_url") or None
+    if _mode in ("auto", "registry") and _prompt_kind != "registry":
+        # REROUTE-1 initial selection: no explicit node choice (auto)
+        # or a saved registry choice starts on the registry best
+        # (non-full near tip, else least-loaded, seed fallback) --
+        # not blindly on a possibly-full seed. Bounded fetch.
+        print("  Asking the registry for the best online node...")
+        _url, _detail = _choose_registry_node(
+            fetch=lambda: _fetch_registry_payload(
+                timeout=REROUTE_FETCH_TIMEOUT_S, attempts=1))
+        print(f"  Using registry node: {_c(CYN, _url)}{RST} ({_detail})")
+        _session_node = _url
+        if _mode == "registry":
+            _save_node_url(settings, _url, mode="registry")
 
     miner = PCMiner(args.wallet, args.privkey, miner_id=args.miner_id,
-                    node_url=args.node or settings.get("node_url") or None,
+                    node_url=_session_node, node_mode=_mode,
                     core_suffix=core_suffix, mazepriv=mp, mazepub=mz,
                     pqc_pub=pqc_pub, pqc_priv=pqc_priv, model_format=model_format,
                     cpu_percent=cpu_percent, proc_workers=args.procs, max_maze_size=args.max_maze_size, local_gen=(not args.no_local_gen))

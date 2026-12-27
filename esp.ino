@@ -3394,6 +3394,10 @@ static uint32_t gRegisterWaitStartMs = 0;
 static bool     gWsBegun = false;
 static char     gNodeHost[64] = "";
 static uint16_t gNodePort = 0;
+static bool     gRerouteHold = false;
+static bool     gRerouteLoaded = false;
+static uint32_t gRerouteAtMs = 0;
+static uint32_t gRerouteDeadlineMs = 0;
 static uint8_t  gRegFailStreak = 0;
 static bool     gConnectedSinceBegin = false;
 static uint32_t gWsBeginMs = 0;
@@ -4253,10 +4257,102 @@ static void doReconnect(const char* why) {
   webSocket.disconnect();
 }
 
+static bool rerouteHostValid(const char* h) {
+  if (!h) return false;
+  size_t n = strlen(h);
+  if (n == 0 || n >= sizeof(gNodeHost)) return false;
+  if (h[0] == '.' || h[0] == '-' || h[n - 1] == '.' || h[n - 1] == '-') return false;
+  for (size_t i = 0; i < n; i++) {
+    char c = h[i];
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '.' || c == '-';
+    if (!ok) return false;
+    if (c == '.' && h[i + 1] == '.') return false;
+  }
+  return true;
+}
+
+static void reroutePersist() {
+  Preferences prefs;
+  if (!prefs.begin("mcx-node", false)) return;
+  if (gRerouteHold) {
+    prefs.putString("host", gNodeHost);
+    prefs.putUShort("port", gNodePort);
+  } else {
+    prefs.remove("host");
+    prefs.remove("port");
+  }
+  prefs.end();
+}
+
 static void pickConfiguredNode() {
+  if (gRerouteHold) return;
+  if (!gRerouteLoaded) {
+    gRerouteLoaded = true;
+    Preferences prefs;
+    if (prefs.begin("mcx-node", true)) {
+      String h = prefs.getString("host", "");
+      uint16_t port = prefs.getUShort("port", 0);
+      prefs.end();
+      if (rerouteHostValid(h.c_str()) && port != 0 &&
+          !(strcmp(h.c_str(), MCX_NODE_HOST) == 0 && port == MCX_NODE_PORT)) {
+        strncpy(gNodeHost, h.c_str(), sizeof(gNodeHost) - 1);
+        gNodeHost[sizeof(gNodeHost) - 1] = '\0';
+        gNodePort = port;
+        gRerouteHold = true;
+        gRerouteDeadlineMs = millis() + 180000u;
+        logf_("WS", "using saved reroute node %s:%d", gNodeHost, (int)gNodePort);
+        return;
+      }
+    }
+  }
   strncpy(gNodeHost, MCX_NODE_HOST, sizeof(gNodeHost) - 1);
   gNodeHost[sizeof(gNodeHost) - 1] = '\0';
   gNodePort = MCX_NODE_PORT;
+}
+
+static void rerouteRevert(const char* why) {
+  logf_("WS", "reroute revert (%s): back to configured node %s:%d",
+        why, MCX_NODE_HOST, (int)MCX_NODE_PORT);
+  gRerouteHold = false;
+  gRerouteDeadlineMs = 0;
+  reroutePersist();
+  strncpy(gNodeHost, MCX_NODE_HOST, sizeof(gNodeHost) - 1);
+  gNodeHost[sizeof(gNodeHost) - 1] = '\0';
+  gNodePort = MCX_NODE_PORT;
+  gWsBegun = false;
+  doReconnect("reroute revert");
+}
+
+static void handleReroute(JsonDocument& doc) {
+  const char* host = doc["host"] | "";
+  int port = doc["port"] | 8080;
+  uint32_t now = millis();
+  if (!rerouteHostValid(host) || port < 1 || port > 65535) {
+    logf_("WS", "reroute ignored: bad host/port");
+    return;
+  }
+  if (strcmp(host, gNodeHost) == 0 && (uint16_t)port == gNodePort) {
+    logf_("WS", "reroute ignored: already on %s:%d", host, (int)port);
+    return;
+  }
+  if (gRerouteAtMs != 0 && (now - gRerouteAtMs) < 600000u) {
+    logf_("WS", "reroute ignored: cooldown");
+    return;
+  }
+  logf_("WS", "reroute: %s:%d -> %s:%d (same key/maze, re-register)",
+        gNodeHost, (int)gNodePort, host, (int)port);
+  strncpy(gNodeHost, host, sizeof(gNodeHost) - 1);
+  gNodeHost[sizeof(gNodeHost) - 1] = '\0';
+  gNodePort = (uint16_t)port;
+  gRerouteHold = true;
+  gRerouteLoaded = true;
+  gRerouteAtMs = now;
+  gRerouteDeadlineMs = now + 180000u;
+  gRegFailStreak = 0;
+  reroutePersist();
+  gWsBegun = false;
+  doReconnect("reroute");
 }
 
 static void wsBeginCurrent() {
@@ -4277,6 +4373,11 @@ static void wsBeginCurrent() {
 }
 
 static void wsEnsureBegun() {
+  if (gRerouteHold && gRerouteDeadlineMs != 0 && !gRegistered &&
+      (int32_t)(millis() - gRerouteDeadlineMs) >= 0) {
+    rerouteRevert("no registration on reroute node in 180s");
+    return;
+  }
   if (gWsBegun) return;
   if (WiFi.status() != WL_CONNECTED) return;
   pickConfiguredNode();
@@ -5445,6 +5546,7 @@ static void handleMessage(const char* payload, size_t len) {
   if (strcmp(type, "registered") == 0) {
     gRegistered = true;
     gRegFailStreak = 0;
+    gRerouteDeadlineMs = 0;
     gPhase = PH_WAIT_MAZE;
     gConnectedMs = millis();
     gMazeAskDone = false;
@@ -5500,6 +5602,8 @@ static void handleMessage(const char* payload, size_t len) {
     gChalHw = mcxChalHwProbe(gChalSeedWords);
     logf_("CHAL", "computing %u bytes commitment (%s inner + software outer, node expiry 60s)...",
           (unsigned)memSize, gChalHw ? "HW SHA" : "software");
+  } else if (strcmp(type, "reroute") == 0) {
+    handleReroute(doc);
   } else if (strcmp(type, "error") == 0) {
     const char* m = doc["message"] | "";
     logf_("RX", "server error: %s", m);
