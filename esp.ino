@@ -4135,7 +4135,10 @@ static uint32_t mRate() {
 }
 static void formatMRate(char* out, size_t n) {
   uint32_t rate = mRate();
-  if (rate >= 1000000)
+  if (rate >= 1000000000UL)
+    snprintf(out, n, "%lu.%02lu GM/s", (unsigned long)(rate / 1000000000UL),
+             (unsigned long)((rate % 1000000000UL) / 10000000UL));
+  else if (rate >= 1000000)
     snprintf(out, n, "%lu.%02lu MM/s", (unsigned long)(rate / 1000000),
              (unsigned long)((rate % 1000000) / 10000));
   else if (rate >= 1000)

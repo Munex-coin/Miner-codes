@@ -258,6 +258,10 @@ def log(msg, state="info", tag="sys0"):
 
 def format_m_rate(rate):
     rate = max(0.0, float(rate or 0))
+    if rate >= 1_000_000_000_000:
+        return f"{rate/1_000_000_000_000:.2f} TM/s"
+    if rate >= 1_000_000_000:
+        return f"{rate/1_000_000_000:.2f} GM/s"
     if rate >= 1_000_000:
         return f"{rate/1_000_000:.2f} MM/s"
     if rate >= 1_000:
@@ -6127,19 +6131,41 @@ class PCMiner:
                     self._note_sealed(data["sealed_walls"])
                 if data.get("opened_walls") and self.maze:
                     self._note_opened(data["opened_walls"])
-                if st.get("shrink") and st.get("newsize"):
-                    log(f"{_c(RED, 'Ghost caught you!')} Maze shrunk to {st['newsize']}\u00b3", "warning", "pog0")
-                    self.size = safe_int(st["newsize"], self.size)
+                _shrink_size = st.get("newsize") or data.get("size") or st.get("size")
+                if (st.get("shrink") or data.get("shrink") or data.get("ghost_caught")) and (_shrink_size or data.get("maze") or data.get("start") or st.get("newspawn")):
+                    log(f"{_c(RED, 'Ghost caught you!')} Maze shrunk to {_shrink_size}\u00b3", "warning", "pog0")
+                    if _shrink_size:
+                        self.size = safe_int(_shrink_size, self.size)
                     if data.get("maze"):
                         self.maze = _maze_from_wire(data["maze"], data.get("size") or self.size)
-                    if data.get("start"):
-                        self.current = tuple(data["start"])
-                    if data.get("goal"):
-                        self.goal = tuple(data["goal"])
+                    if data.get("start") or st.get("newspawn"):
+                        self.current = tuple(data.get("start") or st["newspawn"])
+                    if data.get("goal") or st.get("newgoal"):
+                        self.goal = tuple(data.get("goal") or st["newgoal"])
+                    if data.get("growthcount") is not None:
+                        self.growthcount = safe_int(data["growthcount"], self.growthcount)
                     if data.get("movenonce") is not None:
                         # R30: monotonic (see the adoption above) — a stale
                         # shrink ack must not move the nonce backwards.
                         self.movenonce = max(self.movenonce, safe_int(data["movenonce"], self.movenonce))
+            elif data.get("code") == "maze_repaired" or (data.get("maze") and data.get("start") and data.get("goal")):
+                # Self-heal ack (success=false): adopt healed maze/start/goal
+                # immediately; ignoring it left miner planning in old maze.
+                _st = data.get("state", {}) or {}
+                _sz = _st.get("newsize") or data.get("size") or _st.get("size")
+                if _sz:
+                    self.size = safe_int(_sz, self.size)
+                if data.get("maze"):
+                    self.maze = _maze_from_wire(data["maze"], _sz or self.size)
+                if data.get("start") or _st.get("newspawn"):
+                    self.current = tuple(data.get("start") or _st["newspawn"])
+                if data.get("goal") or _st.get("newgoal"):
+                    self.goal = tuple(data.get("goal") or _st["newgoal"])
+                if data.get("growthcount") is not None:
+                    self.growthcount = safe_int(data["growthcount"], self.growthcount)
+                if data.get("movenonce") is not None:
+                    self.movenonce = max(self.movenonce, safe_int(data["movenonce"], self.movenonce))
+                log("Maze repaired by node — healed maze adopted", "warning", "pog0")
 
         elif msg_type == "wall_hit" or msg_type == "wall_hit_solved":
             # R24: same stale-ack guard as maze_move_ack above.
