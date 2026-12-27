@@ -4966,7 +4966,7 @@ static void handleMoveAck(JsonDocument& doc) {
     }
     aiLearn(reward, terminal, open);
     gWallHeat *= 0.9f;
-    if (caught) requestResync("caught ack without replacement maze");
+    if (caught || (!st.isNull() && (st["shrink"] | false)) || (doc["shrink"] | false)) requestResync("caught/shrink ack without replacement maze");
     gNextMoveMs = millis() + MOVE_PACING_MS;
   } else {
     const int ackSize = !st.isNull() && !st["size"].isNull() ? (st["size"] | 0) : (doc["size"] | 0);
