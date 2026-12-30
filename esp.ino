@@ -3428,6 +3428,16 @@ static int8_t   gGhost[3] = { 0, 0, 0 };
 static bool     gHasGhost = false;
 static bool     gBfsIgnoreSealed = false;
 static bool     gBfsIgnoreGhost = false;
+static uint8_t* gMutBase = NULL;
+static int      gMutBaseCap = 0;
+static int      gMutBaseDim = 0;
+static uint8_t  gMutSeed[32];
+static bool     gMutSeedOk = false;
+static int64_t  gMutEpoch = -1;
+static int64_t  gMutEntropyHeight = 0;
+static int64_t  gMutAppliedEpoch = -1;
+static int64_t  gMutAppliedGrowth = -1;
+static uint8_t  gMutAppliedHash[32];
 
 static uint8_t* gStreamCells = NULL;
 static int      gStreamDim = 0;
@@ -3727,6 +3737,207 @@ static int bfsFirstStep(const int8_t s[3], const int8_t g[3], int out[3]) {
 static void computeOpen(int open[6]) {
   for (int d = 0; d < 6; d++)
     open[d] = isOpen(gCur[0] + kDirDx[d], gCur[1] + kDirDy[d], gCur[2] + kDirDz[d]) ? 1 : 0;
+}
+
+static void mutCaptureBase(const char* seedHex) {
+  uint8_t seed[32];
+  bool seedOk = false;
+  if (seedHex && *seedHex) {
+    const char* hx = seedHex;
+    if (hx[0] == '0' && (hx[1] == 'x' || hx[1] == 'X')) hx += 2;
+    seedOk = hexDecode(hx, seed, 32);
+  }
+  if (!gCells || gDim <= 0) {
+    if (seedOk) { memcpy(gMutSeed, seed, 32); gMutSeedOk = true; }
+    return;
+  }
+  if (gMutBase && gMutBaseDim == gDim &&
+      (!seedOk || (gMutSeedOk && memcmp(seed, gMutSeed, 32) == 0))) {
+    if (seedOk && !gMutSeedOk) { memcpy(gMutSeed, seed, 32); gMutSeedOk = true; }
+    return;
+  }
+  int cells = gDim * gDim * gDim;
+  if (cells > gMutBaseCap) {
+    uint8_t* nb = (uint8_t*)realloc(gMutBase, (size_t)cells);
+    if (!nb) { logf_("MUT", "base alloc failed cells=%d", cells); return; }
+    gMutBase = nb;
+    gMutBaseCap = cells;
+  }
+  memcpy(gMutBase, gCells, (size_t)cells);
+  gMutBaseDim = gDim;
+  if (seedOk) { memcpy(gMutSeed, seed, 32); gMutSeedOk = true; }
+}
+
+static bool mutLocalKeepsConnected(int x, int y, int z) {
+  int nbrs[6][3];
+  int nn = 0;
+  for (int d = 0; d < 6; d++) {
+    int nx = x + kDirDx[d], ny = y + kDirDy[d], nz = z + kDirDz[d];
+    if (!inBounds(nx, ny, nz)) continue;
+    if (gCells[cellIdx(nx, ny, nz)] == 0) {
+      nbrs[nn][0] = nx; nbrs[nn][1] = ny; nbrs[nn][2] = nz; nn++;
+    }
+  }
+  if (nn <= 1) return true;
+  int seen[64][3];
+  int dist[64];
+  int ns = 0;
+  seen[0][0] = nbrs[0][0]; seen[0][1] = nbrs[0][1]; seen[0][2] = nbrs[0][2];
+  dist[0] = 0;
+  ns = 1;
+  for (int head = 0; head < ns; head++) {
+    if (dist[head] >= 2) continue;
+    for (int d = 0; d < 6; d++) {
+      int nx = seen[head][0] + kDirDx[d];
+      int ny = seen[head][1] + kDirDy[d];
+      int nz = seen[head][2] + kDirDz[d];
+      if (nx == x && ny == y && nz == z) continue;
+      if (!inBounds(nx, ny, nz)) continue;
+      if (gCells[cellIdx(nx, ny, nz)] != 0) continue;
+      bool dup = false;
+      for (int i = 0; i < ns; i++)
+        if (seen[i][0] == nx && seen[i][1] == ny && seen[i][2] == nz) dup = true;
+      if (dup || ns >= 64) continue;
+      seen[ns][0] = nx; seen[ns][1] = ny; seen[ns][2] = nz;
+      dist[ns] = dist[head] + 1;
+      ns++;
+    }
+  }
+  for (int i = 0; i < nn; i++) {
+    bool found = false;
+    for (int j = 0; j < ns; j++)
+      if (seen[j][0] == nbrs[i][0] && seen[j][1] == nbrs[i][1] &&
+          seen[j][2] == nbrs[i][2]) found = true;
+    if (!found) return false;
+  }
+  return true;
+}
+
+static void mutApplyFrozen(int64_t epoch, int64_t entropyHeight,
+                           const uint8_t entropyHash[32], int protectedZ,
+                           const int startPos[3]) {
+  gMutEpoch = epoch;
+  gMutEntropyHeight = entropyHeight;
+  if (epoch == gMutAppliedEpoch && gGrowth == gMutAppliedGrowth &&
+      memcmp(entropyHash, gMutAppliedHash, 32) == 0) return;
+  if (!gMutBase || gMutBaseDim != gDim || !gMutSeedOk || !gCells || gDim <= 0) {
+    logf_("MUT", "mut fields but no base maze/seed captured");
+    gMutAppliedEpoch = -1;
+    return;
+  }
+  int size = gDim;
+  int cells = size * size * size;
+  if (!ensureBfsCap(cells)) { logf_("MUT", "bfs alloc failed"); return; }
+  uint8_t in[8 + 32 + 32 + 8 + 8 + 4];
+  memcpy(in, "MCXMUTV1", 8);
+  memcpy(in + 8, gMutSeed, 32);
+  memcpy(in + 40, entropyHash, 32);
+  uint64_t ep = (uint64_t)epoch;
+  uint64_t gc = (uint64_t)gGrowth;
+  uint32_t pz = (uint32_t)protectedZ;
+  for (int i = 0; i < 8; i++) in[72 + i] = (uint8_t)(ep >> (56 - 8 * i));
+  for (int i = 0; i < 8; i++) in[80 + i] = (uint8_t)(gc >> (56 - 8 * i));
+  for (int i = 0; i < 4; i++) in[88 + i] = (uint8_t)(pz >> (24 - 8 * i));
+  uint8_t digest[32];
+  keccak256(in, sizeof(in), digest);
+  uint64_t x = 0;
+  for (int i = 0; i < 8; i++) x = (x << 8) | digest[i];
+  if (x == 0) x = 0x9e3779b97f4a7c15ULL;
+  memcpy(gCells, gMutBase, (size_t)cells);
+  int nClosures = 0;
+  for (int z = 0; z < size; z++) {
+    for (int y = 0; y < size; y++) {
+      for (int xx = 0; xx < size; xx++) {
+        if (z == protectedZ) continue;
+        if (xx == startPos[0] && y == startPos[1] && z == startPos[2]) continue;
+        if (xx == size - 1 && y == size - 1 && z == size - 1) continue;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        uint32_t randv = (uint32_t)((x * 2685821657736338717ULL) % 1000000ULL);
+        int ci = cellIdx(xx, y, z);
+        if (gCells[ci] != 0) {
+          if (randv < 20000u) gCells[ci] = 0;
+        } else if (randv < 36000u && mutLocalKeepsConnected(xx, y, z)) {
+          gCells[ci] = 1;
+          gPar[nClosures++] = (int16_t)ci;
+        }
+      }
+    }
+  }
+  memset(gVis, 0, (size_t)cells);
+  int head = 0, tail = 0;
+  int si = cellIdx(startPos[0], startPos[1], startPos[2]);
+  int gi = cellIdx(size - 1, size - 1, size - 1);
+  gQue[tail++] = (int16_t)si;
+  gVis[si] = 1;
+  while (head < tail) {
+    int ci = gQue[head++];
+    if (ci == gi) break;
+    int cz = ci / (size * size);
+    int rem = ci % (size * size);
+    int cy = rem / size, cx = rem % size;
+    for (int d = 0; d < 6; d++) {
+      int nx = cx + kDirDx[d], ny = cy + kDirDy[d], nz = cz + kDirDz[d];
+      if (!inBounds(nx, ny, nz)) continue;
+      int ni = cellIdx(nx, ny, nz);
+      if (gVis[ni] || gCells[ni] != 0) continue;
+      gVis[ni] = 1;
+      gQue[tail++] = (int16_t)ni;
+    }
+  }
+  if (!gVis[gi]) {
+    for (int i = 0; i < nClosures; i++) gCells[gPar[i]] = 0;
+  }
+  clearSealedSet();
+  gMutAppliedEpoch = epoch;
+  gMutAppliedGrowth = gGrowth;
+  memcpy(gMutAppliedHash, entropyHash, 32);
+  gNoPathCount = 0;
+  gHasPrev = false;
+  logf_("MUT", "epoch=%lld entropy_h=%lld protected_z=%d frozen maze applied",
+        (long long)epoch, (long long)entropyHeight, protectedZ);
+}
+
+static bool mutApplyFields(JsonVariantConst epochV, JsonVariantConst hashV,
+                           JsonVariantConst heightV, JsonVariantConst pzV,
+                           JsonVariantConst startV) {
+  if (epochV.isNull() || hashV.isNull()) return false;
+  const char* eh = hashV | (const char*)"";
+  if (eh[0] == '0' && (eh[1] == 'x' || eh[1] == 'X')) eh += 2;
+  uint8_t entropyHash[32];
+  if (!hexDecode(eh, entropyHash, 32)) return false;
+  int startPos[3] = { gCur[0], gCur[1], gCur[2] };
+  JsonArrayConst sp = startV.as<JsonArrayConst>();
+  if (!sp.isNull() && sp.size() >= 3 && sp[0].is<int>() && sp[1].is<int>() &&
+      sp[2].is<int>()) {
+    int sx = sp[0].as<int>(), sy = sp[1].as<int>(), sz = sp[2].as<int>();
+    if (inBounds(sx, sy, sz)) {
+      startPos[0] = sx; startPos[1] = sy; startPos[2] = sz;
+    }
+  }
+  mutApplyFrozen(epochV.as<int64_t>(), heightV | (int64_t)0, entropyHash,
+                 pzV | 0, startPos);
+  return true;
+}
+
+static bool mutApplyFrom(JsonVariantConst src) {
+  if (src.isNull()) return false;
+  return mutApplyFields(src["mut_epoch"], src["mut_entropy_hash"],
+                        src["mut_entropy_height"], src["mut_protected_z"],
+                        src["mut_start_pos"]);
+}
+
+static bool mutApplyDoc(const JsonDocument& doc) {
+  if (mutApplyFields(doc["mut_epoch"], doc["mut_entropy_hash"],
+                     doc["mut_entropy_height"], doc["mut_protected_z"],
+                     doc["mut_start_pos"])) return true;
+  return mutApplyFrom(doc["state"].as<JsonVariantConst>());
+}
+
+static void mutClear() {
+  gMutEpoch = -1;
+  gMutAppliedEpoch = -1;
 }
 
 static void aiFeatures(const int open[6], int a, float phi[AI_NF]) {
@@ -4167,11 +4378,22 @@ static void balanceTick(uint32_t now) {
 static bool sendMove(int dirIdx) {
   if (dirIdx < 0 || dirIdx >= 6 || !gWsUp || !gRegistered) return false;
   char auth[512];
-  int n = snprintf(auth, sizeof(auth),
-      "{\"chainid\":%d,\"direction\":\"%s\",\"domain\":\"MCXPOGMOVEV1\","
-      "\"mazeid\":\"%s\",\"mazeversion\":%lld,\"minerid\":\"%s\",\"movenonce\":%lld}",
-      MCX_CHAIN_ID, kDirName[dirIdx], gPubHex, (long long)gGrowth,
-      gMinerId, (long long)(gNonce + 1));
+  int n;
+  if (gMutEpoch >= 0) {
+    n = snprintf(auth, sizeof(auth),
+        "{\"chainid\":%d,\"direction\":\"%s\",\"domain\":\"MCXPOGMOVEV2\","
+        "\"mazeid\":\"%s\",\"mazeversion\":%lld,\"minerid\":\"%s\",\"movenonce\":%lld,"
+        "\"mut_entropy_height\":%lld,\"mut_epoch\":%lld}",
+        MCX_CHAIN_ID, kDirName[dirIdx], gPubHex, (long long)gGrowth,
+        gMinerId, (long long)(gNonce + 1),
+        (long long)gMutEntropyHeight, (long long)gMutEpoch);
+  } else {
+    n = snprintf(auth, sizeof(auth),
+        "{\"chainid\":%d,\"direction\":\"%s\",\"domain\":\"MCXPOGMOVEV1\","
+        "\"mazeid\":\"%s\",\"mazeversion\":%lld,\"minerid\":\"%s\",\"movenonce\":%lld}",
+        MCX_CHAIN_ID, kDirName[dirIdx], gPubHex, (long long)gGrowth,
+        gMinerId, (long long)(gNonce + 1));
+  }
   if (n <= 0 || n >= (int)sizeof(auth)) return false;
   char sig[129];
   if (!mcxSign((const uint8_t*)auth, (size_t)n, sig)) return false;
@@ -4907,6 +5129,7 @@ static void handleMazeInit(JsonDocument& doc) {
     return;
   }
 
+  mutCaptureBase(doc["seed_hex"] | (const char*)"");
   clearSealedSet();
   applyWallList(doc["sealed_walls"].as<JsonVariantConst>(), 1, "sealed");
   setGhostFrom(doc["ghost"], size);
@@ -4914,6 +5137,7 @@ static void handleMazeInit(JsonDocument& doc) {
   memcpy(gGoal, nextGoal, sizeof(gGoal));
   gNonce = doc["movenonce"] | (int64_t)0;
   gGrowth = doc["growthcount"] | (int64_t)0;
+  mutApplyDoc(doc);
   gHasMaze = true;
   gPhase = PH_MINE;
   gAwait = AWAIT_NONE;
@@ -4951,6 +5175,8 @@ static void handleMazeState(JsonDocument& doc) {
   setGhostFrom(st["ghost"], size);
   gNonce = st["movenonce"] | (int64_t)0;
   gGrowth = st["growthcount"] | (int64_t)0;
+  mutCaptureBase(st["seed_hex"] | (const char*)"");
+  if (!mutApplyFrom(st.as<JsonVariantConst>())) mutApplyDoc(doc);
   gHasMaze = true;
   gPhase = PH_MINE;
   gAwait = AWAIT_NONE;
@@ -5005,9 +5231,12 @@ static void handleMoveAck(JsonDocument& doc) {
       memcpy(gGoal, nextGoal, sizeof(gGoal));
       if (!doc["movenonce"].isNull()) gNonce = doc["movenonce"].as<int64_t>();
       if (!doc["growthcount"].isNull()) gGrowth = doc["growthcount"].as<int64_t>();
+      mutCaptureBase(doc["seed_hex"] | (const char*)"");
       clearSealedSet();
       applyWallList(doc["sealed_walls"].as<JsonVariantConst>(), 1, "sealed");
       setGhostFrom(doc["ghost"], size);
+      gMutAppliedEpoch = -1;
+      if (!mutApplyDoc(doc)) mutClear();
 
       int open[6];
       computeOpen(open);
@@ -5049,6 +5278,7 @@ static void handleMoveAck(JsonDocument& doc) {
       applyWallList(st["sealed_walls"].as<JsonVariantConst>(), 1, "sealed");
       applyWallList(st["opened_walls"].as<JsonVariantConst>(), 0, "opened");
     }
+    mutApplyDoc(doc);
 
     int open[6];
     computeOpen(open);
@@ -5193,7 +5423,10 @@ static void handleWallSolved(JsonDocument& doc) {
   JsonArrayConst go = doc["goal"].as<JsonArrayConst>();
   int size = doc["size"] | 0;
   if (!arr.isNull() && adoptMazeArr(arr, size)) {
+    mutCaptureBase(doc["seed_hex"] | (const char*)"");
     applySealedSetFull(doc["sealed_walls"].as<JsonVariantConst>());
+    gMutAppliedEpoch = -1;
+    if (!mutApplyDoc(doc)) mutClear();
     int8_t nextCur[3], nextGoal[3];
     if (!readMazeCoord(pos, size, nextCur) || !readMazeCoord(go, size, nextGoal)) {
       logf_("POW", "wall_hit_solved has invalid position/goal coordinates");

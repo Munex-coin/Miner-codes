@@ -555,6 +555,106 @@ def _keccak256(data: bytes) -> bytes:
     except ImportError:
         raise ImportError("Install eth_utils or pycryptodome for Keccak-256")
 
+# MUT-13800: frozen epoch maze. Node sends additive mut_* ack fields from
+# activation height 13800 (epoch = 16 accepted moves, entropy = block hash
+# at height-2). Miner rebuilds the exact frozen maze from its drawn base
+# maze; absent fields (pre-activation / old node) = base maze + V1 signing.
+MUT_P_OPEN_PPM = 20000
+MUT_P_CLOSE_PPM = 36000
+_MUT_DIRS = ((1,0,0),(-1,0,0),(0,1,0),(0,-1,0),(0,0,1),(0,0,-1))
+
+def _mut_local_keeps_connected(wall, size, x, y, z):
+    nbrs = [(x+dx, y+dy, z+dz) for dx, dy, dz in _MUT_DIRS
+            if 0 <= x+dx < size and 0 <= y+dy < size and 0 <= z+dz < size
+            and not wall[z+dz][y+dy][x+dx]]
+    if len(nbrs) <= 1:
+        return True
+    seen = {nbrs[0]}
+    q = [(nbrs[0], 0)]
+    while q:
+        (cx, cy, cz), d = q.pop(0)
+        if d >= 2:
+            continue
+        for dx, dy, dz in _MUT_DIRS:
+            n = (cx+dx, cy+dy, cz+dz)
+            if n == (x, y, z) or n in seen:
+                continue
+            if 0 <= n[0] < size and 0 <= n[1] < size and 0 <= n[2] < size \
+                    and not wall[n[2]][n[1]][n[0]]:
+                seen.add(n)
+                q.append((n, d+1))
+    return all(n in seen for n in nbrs)
+
+def _mut_frozen_maze(base_flat, size, maze_seed, entropy_hash, epoch,
+                     growthcount, protected_z, start_pos):
+    """base_flat: bytes len size**3, idx=(z*size+y)*size+x, 1=wall.
+    Returns dense maze[z][y][x] of bool, per frozen MCXMUTV1 formula."""
+    seed64 = int.from_bytes(_keccak256(
+        b"MCXMUTV1" + bytes(maze_seed) + bytes(entropy_hash)
+        + int(epoch).to_bytes(8, "big")
+        + int(growthcount).to_bytes(8, "big")
+        + int(protected_z).to_bytes(4, "big"))[:8], "big")
+    x = seed64 or 0x9e3779b97f4a7c15
+    wall = [[[bool(base_flat[(z*size+y)*size+xx]) for xx in range(size)]
+             for y in range(size)] for z in range(size)]
+    goal = (size-1, size-1, size-1)
+    start = tuple(start_pos)
+    closures = []
+    for z in range(size):
+        for y in range(size):
+            for xx in range(size):
+                if z == protected_z or (xx, y, z) == start or (xx, y, z) == goal:
+                    continue
+                x ^= x >> 12
+                x ^= (x << 25) & 0xFFFFFFFFFFFFFFFF
+                x ^= x >> 27
+                rand = ((x * 2685821657736338717) & 0xFFFFFFFFFFFFFFFF) % 1000000
+                if wall[z][y][xx]:
+                    if rand < MUT_P_OPEN_PPM:
+                        wall[z][y][xx] = False
+                elif rand < MUT_P_CLOSE_PPM and \
+                        _mut_local_keeps_connected(wall, size, xx, y, z):
+                    wall[z][y][xx] = True
+                    closures.append((xx, y, z))
+    seen = {start}
+    q = [start]
+    while q:
+        cx, cy, cz = q.pop(0)
+        if (cx, cy, cz) == goal:
+            break
+        for dx, dy, dz in _MUT_DIRS:
+            n = (cx+dx, cy+dy, cz+dz)
+            if n not in seen and 0 <= n[0] < size and 0 <= n[1] < size \
+                    and 0 <= n[2] < size and not wall[n[2]][n[1]][n[0]]:
+                seen.add(n)
+                q.append(n)
+    if goal not in seen:
+        for xx, y, z in closures:
+            wall[z][y][xx] = False
+    return wall
+
+def _mut_fields(src):
+    """Extract mut_* fields from a message dict (top level or state)."""
+    if not isinstance(src, dict):
+        return None
+    for d in (src, src.get("state") if isinstance(src.get("state"), dict) else None):
+        if d and d.get("mut_epoch") is not None and d.get("mut_entropy_hash"):
+            try:
+                eh = str(d["mut_entropy_hash"])
+                if eh.startswith(("0x", "0X")):
+                    eh = eh[2:]
+                sp = d.get("mut_start_pos")
+                return {
+                    "epoch": int(d["mut_epoch"]),
+                    "entropy_height": int(d.get("mut_entropy_height") or 0),
+                    "entropy_hash": bytes.fromhex(eh),
+                    "protected_z": int(d.get("mut_protected_z") or 0),
+                    "start_pos": tuple(int(v) for v in sp) if sp else None,
+                }
+            except Exception:
+                return None
+    return None
+
 # ---------------------------------------------------------------------------
 # R63: verbatim port of the node maze generation.
 # See _local_gen_dense below. Bit-identical output (same seed/size/
@@ -3823,6 +3923,12 @@ class PCMiner:
         self.sealed_cells = set()
         self._probe_cell = None
         self._maze_root = None
+        self._mut_epoch = None      # MUT-13800: None = V1 / no mutation
+        self._mut_entropy_height = 0
+        self._mut_applied_key = None
+        self._mut_base_flat = None  # drawn base maze, flat bytes
+        self._mut_base_size = 0
+        self._mut_seed = None       # maze seed bytes for MCXMUTV1
         self._agree = deque(maxlen=300)      # TRAIN-2: net-vs-planner agreement on real moves
         self._synth_cache = None
         self._synth_total = 0
@@ -5446,12 +5552,22 @@ class PCMiner:
             self.pending_ack = asyncio.get_event_loop().create_future()
 
             move_nonce = self.movenonce + 1
-            auth_msg = canonical_json_bytes({
-                "domain": "MCXPOGMOVEV1", "chainid": CHAIN_ID,
-                "minerid": self.miner_id, "mazeid": self.maze_id,
-                "mazeversion": self.growthcount, "movenonce": move_nonce,
-                "direction": direction,
-            })
+            if getattr(self, "_mut_epoch", None) is not None:
+                auth_msg = canonical_json_bytes({
+                    "domain": "MCXPOGMOVEV2", "chainid": CHAIN_ID,
+                    "minerid": self.miner_id, "mazeid": self.maze_id,
+                    "mazeversion": self.growthcount, "movenonce": move_nonce,
+                    "direction": direction,
+                    "mut_epoch": self._mut_epoch,
+                    "mut_entropy_height": self._mut_entropy_height,
+                })
+            else:
+                auth_msg = canonical_json_bytes({
+                    "domain": "MCXPOGMOVEV1", "chainid": CHAIN_ID,
+                    "minerid": self.miner_id, "mazeid": self.maze_id,
+                    "mazeversion": self.growthcount, "movenonce": move_nonce,
+                    "direction": direction,
+                })
             loop = asyncio.get_event_loop()
             sig = await loop.run_in_executor(None, sign_bytes, self.privkey, auth_msg)
             self.sent_nonce = move_nonce
@@ -5460,6 +5576,11 @@ class PCMiner:
                 "type": "maze_move", "miner_id": self.miner_id, "maze_id": self.maze_id,
                 "direction": direction, "signature": sig, "move_nonce": move_nonce,
             }
+            if getattr(self, "_mut_epoch", None) is not None:
+                # V2 signature binds these; node verifies V1 when
+                # absent, so omitting them = Invalid signature loop.
+                payload["mut_epoch"] = self._mut_epoch
+                payload["mut_entropy_height"] = self._mut_entropy_height
 
             ping_start = time.time()
             try:
@@ -5685,6 +5806,13 @@ class PCMiner:
                             self.growthcount = safe_int(st["new_growthcount"], self.growthcount)
                         if st.get("new_movenonce") is not None:
                             self.movenonce = safe_int(st["new_movenonce"], self.movenonce)
+                        self._mut_capture_base(ack.get("seed_hex"))
+                        _mf = _mut_fields(ack)
+                        if _mf:
+                            self._mut_applied_key = None
+                            self._mut_apply(_mf)
+                        else:
+                            self._mut_clear()
                         if not self.maze or len(self.maze) != self.size:
                             await self.request_state_sync()
                             return
@@ -6065,6 +6193,71 @@ class PCMiner:
                 pass
             return -1, None
 
+    def _mut_capture_base(self, seed_hex=None):
+        """Snapshot the drawn base maze + seed before seals/mutation touch
+        self.maze. Same seed+size keeps the first (pure) snapshot."""
+        try:
+            seed = None
+            if seed_hex:
+                sh = str(seed_hex)
+                if sh.startswith(("0x", "0X")):
+                    sh = sh[2:]
+                seed = bytes.fromhex(sh)
+            if not self.maze or not self.size or len(self.maze) != self.size:
+                if seed:
+                    self._mut_seed = seed
+                return
+            if self._mut_base_flat and self._mut_base_size == self.size                     and (not seed or seed == self._mut_seed):
+                if seed and not self._mut_seed:
+                    self._mut_seed = seed
+                return  # keep pure base; self.maze may be frozen/sealed
+            n = self.size
+            self._mut_base_flat = bytes(
+                1 if self.maze[z][y][x] else 0
+                for z in range(n) for y in range(n) for x in range(n))
+            self._mut_base_size = n
+            if seed:
+                self._mut_seed = seed
+        except Exception:
+            pass
+
+    def _mut_clear(self):
+        self._mut_epoch = None
+        self._mut_applied_key = None
+
+    def _mut_apply(self, fields):
+        """Apply mut_* fields: rebuild frozen maze on epoch change so the
+        existing ghost-aware planner replans on it; V2 signing follows."""
+        if not fields:
+            return
+        self._mut_epoch = fields["epoch"]
+        self._mut_entropy_height = fields["entropy_height"]
+        key = (fields["epoch"], fields["entropy_hash"], fields["protected_z"],
+               fields["start_pos"], self.growthcount, self.size)
+        if key == self._mut_applied_key:
+            return
+        if not self._mut_base_flat or self._mut_base_size != self.size \
+                or not self._mut_seed or not self.maze:
+            log("[MUT] mut fields but no base maze/seed captured — resyncing", "warning", "pog0")
+            self._mut_applied_key = None
+            return
+        start = fields["start_pos"] or tuple(self.current or (0, 0, 0))
+        self.maze = _mut_frozen_maze(
+            self._mut_base_flat, self.size, self._mut_seed,
+            fields["entropy_hash"], fields["epoch"], self.growthcount,
+            fields["protected_z"], start)
+        self._mut_applied_key = key
+        self.local_walls.clear()
+        self.sealed_cells = set()
+        self._probe_cell = None
+        self._visited_recent.clear()
+        try:
+            self._plan.invalidate(); self._smart.invalidate()
+        except Exception:
+            pass
+        log(f"[MUT] epoch={fields['epoch']} entropy_h={fields['entropy_height']} "
+            f"protected_z={fields['protected_z']} frozen maze applied", "info", "pog0")
+
     def _reset_state(self):
         self._plan.invalidate(); self._smart.invalidate()
         self.sealed_cells = set()
@@ -6178,6 +6371,8 @@ class PCMiner:
                     log(f"[LOCAL-GEN] maze_init local generation failed ({_lge}) — using node-sent maze", "error", "pog0")
                 finally:
                     await self._send_drawing(False, self.size)
+            self._mut_capture_base(data.get("seed_hex"))
+            self._mut_apply(_mut_fields(data))
             if data.get("sealed_walls") and self.maze:
                 self._note_sealed(data["sealed_walls"])
             if data.get("opened_walls") and self.maze:
@@ -6264,7 +6459,9 @@ class PCMiner:
                             for x in range(n):
                                 if self.maze[z][y][x] == 1 and _old[z][y][x] == 0 and (x, y, z) not in self.local_walls:
                                     self.sealed_cells.add((x, y, z))
+                self._mut_capture_base(state.get("seed_hex"))
                 self._strip_seals()
+            self._mut_apply(_mut_fields(data))
             self._sync_event.set()
             # R35 M3: a sync reply can restart movement -- if the nav
             # task died, start navigate() (guarded against duplicates).
@@ -6297,6 +6494,8 @@ class PCMiner:
                     except Exception:
                         pass
                 st = data.get("state", {}) or {}
+                if not (st.get("caught") or st.get("shrink")):
+                    self._mut_apply(_mut_fields(data))
                 is_transition = st.get("caught") or st.get("shrink")
                 if not is_transition:
                     for key in ("current", "position"):
@@ -6335,6 +6534,13 @@ class PCMiner:
                         # R30: monotonic (see the adoption above) — a stale
                         # shrink ack must not move the nonce backwards.
                         self.movenonce = max(self.movenonce, safe_int(data["movenonce"], self.movenonce))
+                    self._mut_capture_base(data.get("seed_hex"))
+                    _mf = _mut_fields(data)
+                    if _mf:
+                        self._mut_applied_key = None
+                        self._mut_apply(_mf)
+                    else:
+                        self._mut_clear()
             elif data.get("code") == "maze_repaired" or (data.get("maze") and data.get("start") and data.get("goal")):
                 # Self-heal ack (success=false): adopt healed maze/start/goal
                 # immediately; ignoring it left miner planning in old maze.
@@ -6352,6 +6558,13 @@ class PCMiner:
                     self.growthcount = safe_int(data["growthcount"], self.growthcount)
                 if data.get("movenonce") is not None:
                     self.movenonce = max(self.movenonce, safe_int(data["movenonce"], self.movenonce))
+                self._mut_capture_base(data.get("seed_hex"))
+                _mf = _mut_fields(data)
+                if _mf:
+                    self._mut_applied_key = None
+                    self._mut_apply(_mf)
+                else:
+                    self._mut_clear()
                 log("Maze repaired by node — healed maze adopted", "warning", "pog0")
 
         elif msg_type == "wall_hit" or msg_type == "wall_hit_solved":
