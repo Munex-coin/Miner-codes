@@ -586,9 +586,20 @@ def _mut_local_keeps_connected(wall, size, x, y, z):
     return all(n in seen for n in nbrs)
 
 def _mut_frozen_maze(base_flat, size, maze_seed, entropy_hash, epoch,
-                     growthcount, protected_z, start_pos):
+                     growthcount, protected_z, start_pos, goal_pos=None,
+                     current_pos=None):
     """base_flat: bytes len size**3, idx=(z*size+y)*size+x, 1=wall.
-    Returns dense maze[z][y][x] of bool, per frozen MCXMUTV1 formula."""
+    Returns dense maze[z][y][x] of bool, per frozen MCXMUTV1 formula.
+    MUT-GOAL-1: goal is the row goal at epoch creation (mut_goal,
+    goal-flee moves it; corner only as old-node fallback) and
+    start/goal are forced open, exact Rust node parity. The old
+    corner-goal BFS guard kept closures the Rust node reverted
+    (and vice versa), so the miner planned in a different frozen
+    maze and could be fully trapped / goal-unreachable while the
+    node maze was solvable. current_pos escape: if the miner's
+    current cell cannot reach the goal in the frozen maze, revert
+    all closures (openings-only) so recovery can never loop on a
+    trapped map; wall-hit learning covers any node-side closure."""
     seed64 = int.from_bytes(_keccak256(
         b"MCXMUTV1" + bytes(maze_seed) + bytes(entropy_hash)
         + int(epoch).to_bytes(8, "big")
@@ -597,8 +608,10 @@ def _mut_frozen_maze(base_flat, size, maze_seed, entropy_hash, epoch,
     x = seed64 or 0x9e3779b97f4a7c15
     wall = [[[bool(base_flat[(z*size+y)*size+xx]) for xx in range(size)]
              for y in range(size)] for z in range(size)]
-    goal = (size-1, size-1, size-1)
+    goal = tuple(goal_pos) if goal_pos else (size-1, size-1, size-1)
     start = tuple(start_pos)
+    wall[start[2]][start[1]][start[0]] = False
+    wall[goal[2]][goal[1]][goal[0]] = False
     closures = []
     for z in range(size):
         for y in range(size):
@@ -616,19 +629,23 @@ def _mut_frozen_maze(base_flat, size, maze_seed, entropy_hash, epoch,
                         _mut_local_keeps_connected(wall, size, xx, y, z):
                     wall[z][y][xx] = True
                     closures.append((xx, y, z))
-    seen = {start}
-    q = [start]
-    while q:
-        cx, cy, cz = q.pop(0)
-        if (cx, cy, cz) == goal:
-            break
-        for dx, dy, dz in _MUT_DIRS:
-            n = (cx+dx, cy+dy, cz+dz)
-            if n not in seen and 0 <= n[0] < size and 0 <= n[1] < size \
-                    and 0 <= n[2] < size and not wall[n[2]][n[1]][n[0]]:
-                seen.add(n)
-                q.append(n)
-    if goal not in seen:
+    def _reach(src):
+        if wall[src[2]][src[1]][src[0]]:
+            return False
+        seen = {src}
+        q = [src]
+        while q:
+            cx, cy, cz = q.pop(0)
+            if (cx, cy, cz) == goal:
+                return True
+            for dx, dy, dz in _MUT_DIRS:
+                n = (cx+dx, cy+dy, cz+dz)
+                if n not in seen and 0 <= n[0] < size and 0 <= n[1] < size \
+                        and 0 <= n[2] < size and not wall[n[2]][n[1]][n[0]]:
+                    seen.add(n)
+                    q.append(n)
+        return goal in seen
+    if not _reach(start) or (current_pos and not _reach(tuple(current_pos))):
         for xx, y, z in closures:
             wall[z][y][xx] = False
     return wall
@@ -644,12 +661,14 @@ def _mut_fields(src):
                 if eh.startswith(("0x", "0X")):
                     eh = eh[2:]
                 sp = d.get("mut_start_pos")
+                gp = d.get("mut_goal")
                 return {
                     "epoch": int(d["mut_epoch"]),
                     "entropy_height": int(d.get("mut_entropy_height") or 0),
                     "entropy_hash": bytes.fromhex(eh),
                     "protected_z": int(d.get("mut_protected_z") or 0),
                     "start_pos": tuple(int(v) for v in sp) if sp else None,
+                    "goal_pos": tuple(int(v) for v in gp) if gp else None,
                 }
             except Exception:
                 return None
@@ -6157,6 +6176,10 @@ class PCMiner:
         self._random_move_cooldown = 0
         self._oscillation_detected = 0
         self._same_pos_count = 0
+        # MUT-GOAL-1: a resync with the same mut key must not loop
+        # forever on a trapped frozen map -- force a rebuild (the
+        # current-pos escape in _mut_frozen_maze then applies).
+        self._mut_applied_key = None
         await self._request_state_sync_wait()
         return True
 
@@ -6247,7 +6270,9 @@ class PCMiner:
         self._mut_epoch = fields["epoch"]
         self._mut_entropy_height = fields["entropy_height"]
         key = (fields["epoch"], fields["entropy_hash"], fields["protected_z"],
-               fields["start_pos"], self.growthcount, self.size)
+               fields["start_pos"], fields.get("goal_pos"),
+               tuple(self.current) if self.current else None,
+               self.growthcount, self.size)
         if key == self._mut_applied_key:
             return
         if not self._mut_base_flat or self._mut_base_size != self.size \
@@ -6259,7 +6284,9 @@ class PCMiner:
         self.maze = _mut_frozen_maze(
             self._mut_base_flat, self.size, self._mut_seed,
             fields["entropy_hash"], fields["epoch"], self.growthcount,
-            fields["protected_z"], start)
+            fields["protected_z"], start,
+            goal_pos=fields.get("goal_pos") or (tuple(self.goal) if self.goal else None),
+            current_pos=tuple(self.current) if self.current else None)
         self._mut_applied_key = key
         self.local_walls.clear()
         self.sealed_cells = set()
