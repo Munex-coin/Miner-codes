@@ -6296,8 +6296,6 @@ class PCMiner:
             self._plan.invalidate(); self._smart.invalidate()
         except Exception:
             pass
-        log(f"[MUT] epoch={fields['epoch']} entropy_h={fields['entropy_height']} "
-            f"protected_z={fields['protected_z']} frozen maze applied", "info", "pog0")
 
     def _reset_state(self):
         self._plan.invalidate(); self._smart.invalidate()
